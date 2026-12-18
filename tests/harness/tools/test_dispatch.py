@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from focus.generation.parsing import ToolCall
+from focus.generation.dialects import ToolCall
 from focus.harness import (
     BaseTool,
     InMemoryWorkspace,
@@ -44,15 +44,15 @@ class _AsyncEcho(_EchoSchema):
 @pytest.mark.asyncio
 async def test_dispatch_runs_sync_and_async_tools() -> None:
     tools = {"echo": _Echo(), "aecho": _AsyncEcho()}
-    assert await dispatch(tools, ToolCall("echo", '{"text": "hi"}')) == "hi"
-    assert await dispatch(tools, ToolCall("aecho", '{"text": "hi"}')) == "async:hi"
+    assert await dispatch(tools, ToolCall("echo", {"text": "hi"})) == "hi"
+    assert await dispatch(tools, ToolCall("aecho", {"text": "hi"})) == "async:hi"
 
 
 @pytest.mark.asyncio
 async def test_dispatch_forwards_context_to_the_tool() -> None:
     # a call-time workspace reaches StorageTool, not the constructor default
     ws = InMemoryWorkspace()
-    call = ToolCall("storage", '{"operate": "put", "key": "k", "value": "v"}')
+    call = ToolCall("storage", {"operate": "put", "key": "k", "value": "v"})
     out = await dispatch({"storage": StorageTool()}, call, workspace=ws)
     assert out == "Successfully saved k."
     assert ws.read("k") == "v"
@@ -61,10 +61,12 @@ async def test_dispatch_forwards_context_to_the_tool() -> None:
 @pytest.mark.asyncio
 async def test_dispatch_reports_failures_as_strings_never_raises() -> None:
     tools = {"echo": _Echo()}
-    assert "does not exist" in await dispatch(tools, ToolCall("missing", "{}"))
-    missing_arg = await dispatch(tools, ToolCall("echo", "{}"))
+    assert "does not exist" in await dispatch(tools, ToolCall("missing"))
+    missing_arg = await dispatch(tools, ToolCall("echo"))
     assert missing_arg.startswith("error:")
-    assert (await dispatch(tools, ToolCall("echo", "not json"))).startswith("error:")
+    assert (await dispatch(tools, ToolCall("echo", raw="not json"))).startswith(
+        "error:"
+    )
 
 
 def test_tool_schema_shape() -> None:

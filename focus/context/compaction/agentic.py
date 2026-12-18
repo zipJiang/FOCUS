@@ -21,6 +21,7 @@ from focus.context.compaction._summary import (
 )
 from focus.context.triggers import PromptTokens, Trigger
 from focus.generation import SamplingParams
+from focus.generation.dialects import Issue
 from focus.harness.transcript import format_transcript
 from focus.harness.turn import Turn
 from focus.harness.workspace import Workspace
@@ -306,7 +307,11 @@ class Summarize(ContextManager[S]):
                 {
                     "role": "user",
                     "content": self._transcript_template.format(
-                        transcript=format_transcript(compaction.messages, sep="\n\n")
+                        transcript=format_transcript(
+                            compaction.messages,
+                            sep="\n\n",
+                            dialect=fold.policy.format.dialect,
+                        )
                     ),
                 },
             ),
@@ -335,9 +340,13 @@ class Summarize(ContextManager[S]):
                     and len(last.tokens) >= self._max_reply_tokens
                 ):
                     raise ValueError("reply_cap")
+                reply = fold.policy.format.dialect.parse_tokens(
+                    last.tokens, prefix=last.prefix
+                )
+                if Issue.UNCLOSED_REASONING in reply.issues:
+                    raise ValueError("unclosed_reasoning")
                 parsed = parse_summary(
-                    fold.policy.decode(last.tokens),
-                    prefix=fold.policy.decode(last.prefix[-32:]),
+                    reply.turn.text,
                     at_cap=len(last.tokens) >= self._max_reply_tokens,
                 )
                 if len(fold.policy.format.codec.encode(parsed.notes)) > (
@@ -371,8 +380,13 @@ class Summarize(ContextManager[S]):
             )
         if self._require_complete_reply:
             last = rs.turns[-1] if rs.turns else None
-            raw = fold.policy.decode(last.tokens) if last is not None else ""
-            prefix = fold.policy.decode(last.prefix[-32:]) if last is not None else ""
+            issues = (
+                fold.policy.format.dialect.parse_tokens(
+                    last.tokens, prefix=last.prefix
+                ).issues
+                if last is not None
+                else ()
+            )
             reasons = tuple(
                 name
                 for name, failed in (
@@ -382,14 +396,7 @@ class Summarize(ContextManager[S]):
                         last is not None and len(last.tokens) >= self._max_reply_tokens,
                     ),
                     ("empty_notes", not rs.state.kept.strip()),
-                    (
-                        "unclosed_prefix_reasoning",
-                        prefix.rstrip().endswith("<think>") and "</think>" not in raw,
-                    ),
-                    (
-                        "unclosed_reply_reasoning",
-                        "<think>" in raw and "</think>" not in raw,
-                    ),
+                    ("unclosed_reasoning", Issue.UNCLOSED_REASONING in issues),
                 )
                 if failed
             )

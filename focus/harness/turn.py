@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from focus.generation import SamplingParams, TokenId
+from focus.generation.dialects import Issue, Span
 from focus.harness.env import StepResult
 
 
@@ -102,11 +103,19 @@ class Turn[S_co]:
     actor: bool = True
     sampling_params: SamplingParams | None = None
     reward_components: dict[str, float] = field(default_factory=dict)
+    #: What the dialect read each completion token as -- reasoning, text, a call, or
+    #: markup -- tiling :attr:`tokens`. Packing can mask by it (``regions(mask=...)``).
+    spans: tuple[Span, ...] = ()
+    #: Format problems the dialect found in this completion (see
+    #: :class:`~focus.generation.dialects.Issue`); empty for a clean turn.
+    issues: tuple[Issue, ...] = ()
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         """Unpickling old turns bypasses default factories; keep analysis usable."""
         self.__dict__.update(state)
         self.__dict__.setdefault("reward_components", {})
+        self.__dict__.setdefault("spans", ())
+        self.__dict__.setdefault("issues", ())
 
 
 def trainable_logprobs(turns: Sequence[Turn[object]]) -> list[float]:

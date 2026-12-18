@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -12,7 +13,7 @@ from focus.context import PromptTokens, Summarize
 from focus.context.base import AppendOnly
 from focus.context.compaction import DEFAULT_INSTRUCTION
 from focus.generation import Policy, SamplingParams
-from focus.generation.parsing import ToolTurn
+from focus.generation.dialects import ToolTurn
 from focus.harness import (
     Agent,
     BaseTool,
@@ -24,11 +25,7 @@ from focus.harness import (
     ToolError,
     Workspace,
 )
-from focus.harness.tools.submission import (
-    SubmitTool,
-    submission_payload,
-    submitted_call,
-)
+from focus.harness.tools.submission import Submission, SubmitTool
 
 from ._calls import call_key
 from .dataset import Case
@@ -161,19 +158,12 @@ class LocationSubmit(SubmitTool):
             },
         )
 
-    def verify_args(self, params: str | dict[str, Any]) -> dict[str, Any]:
+    def verify_args(self, params: str | Mapping[str, Any]) -> dict[str, Any]:
         args = super().verify_args(params)
         if set(args) != {"locations"}:
             raise ToolError("submit accepts only locations")
-        values = args["locations"]
-        # XML tool dialects deliver arrays as JSON-valued parameter text.
-        if isinstance(values, str):
-            try:
-                values = json.loads(values)
-            except ValueError as exc:
-                raise ToolError("locations must be a JSON array of strings") from exc
         try:
-            normalized = submission(values, maximum=self.maximum)
+            normalized = submission(args["locations"], maximum=self.maximum)
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         return {"locations": list(normalized)}
@@ -214,8 +204,10 @@ class LocBenchEnv(ToolEnv[LocBenchState]):
         self._repeat_limit = repeat_limit
         self._fold_horizon = fold_horizon
         super().__init__(
-            [RepositoryTool(repo, name) for name in ("list", "grep", "read")],
-            submit=LocationSubmit(maximum),
+            [
+                *(RepositoryTool(repo, name) for name in ("list", "grep", "read")),
+                LocationSubmit(maximum),
+            ]
         )
 
     async def initial_state(self) -> LocBenchState:
@@ -245,7 +237,7 @@ class LocBenchEnv(ToolEnv[LocBenchState]):
         workspace: Workspace | None = None,
     ) -> StepResult[LocBenchState]:
         result = await super().step(state, turn, workspace=workspace)
-        if submitted_call(turn, self._submit) is not None or not turn.tool_calls:
+        if self.terminal_call(turn) is not None or not turn.tool_calls:
             return result
         last, count = state.last_request, state.consecutive_requests
         for call in turn.tool_calls:
@@ -263,13 +255,16 @@ class LocBenchEnv(ToolEnv[LocBenchState]):
         )
 
     def on_submit(
-        self, state: LocBenchState, turn: ToolTurn, payload: dict[str, Any]
+        self, state: LocBenchState, turn: ToolTurn, submission: Submission
     ) -> LocBenchState:
-        return replace(state, locations=tuple(payload["locations"]), submitted=True)
+        locations = tuple(submission.payload.get("locations", ()))
+        return replace(state, locations=locations, submitted=True)
 
-    def reward(self, state: LocBenchState, turn: ToolTurn) -> float:
-        args = submission_payload(submitted_call(turn, self._submit), self._submit)
-        return float(score(args.get("locations", []), self._gold)["reward"] or 0.0)
+    def reward(
+        self, state: LocBenchState, turn: ToolTurn, submission: Submission
+    ) -> float:
+        locations = submission.payload.get("locations", [])
+        return float(score(locations, self._gold)["reward"] or 0.0)
 
     def on_tool_calls(self, state: LocBenchState, turn: ToolTurn) -> LocBenchState:
         state = super().on_tool_calls(state, turn)
@@ -284,7 +279,7 @@ class LocBenchEnv(ToolEnv[LocBenchState]):
 
 @dataclass(frozen=True)
 class RunConfig:
-    policy: Policy[ToolTurn]
+    policy: Policy
     max_steps: int = 80
     call_budget: int = 20
     compact: bool = False

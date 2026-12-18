@@ -43,7 +43,7 @@ _TOKEN_ID_RE = re.compile(r"^token_id:(\d+)$")
 logger = logging.getLogger(__name__)
 
 
-class VLLMPolicy(Policy[Any]):
+class VLLMPolicy(Policy):
     """vLLM completions generator for token rollout prompts.
 
     Speaks the OpenAI ``/v1/completions`` wire format but is vLLM-specific: it sends a
@@ -56,7 +56,7 @@ class VLLMPolicy(Policy[Any]):
         self,
         *,
         model: str,
-        format: PolicyFormat[Any] | None = None,
+        format: PolicyFormat | None = None,
         profile: str | None = None,
         served_model: str | None = None,
         base_url: str,

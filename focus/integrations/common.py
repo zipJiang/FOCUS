@@ -10,12 +10,13 @@ because neither trainer trains the critic.
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Protocol
 from uuid import uuid4
 
 from focus.collector import Collector
@@ -38,9 +39,20 @@ class Problem:
     metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
 
+class StepCritic(Protocol):
+    """A critic trained in steps, as :class:`~focus.services.critic.ServedCritic` is:
+    ``begin_step`` opens a step scored by one critic version, ``end_step`` closes it
+    and hands over the step's critic records for training."""
+
+    async def begin_step(self, step: int) -> str: ...
+
+    async def end_step(self, step: int, records: Sequence[dict[str, Any]]) -> Any: ...
+
+
 #: Build the collector for one problem under the trainer's current policy.
-type CollectorFor = Callable[[Policy[Any], Problem], Collector]
-#: Receive one collection's critic records; the critic is trained elsewhere.
+type CollectorFor = Callable[[Policy, Problem], Collector]
+#: Receive critic records -- one collection's, or one rollout step's under Slime -- for
+#: training elsewhere.
 type CriticSink = Callable[[Sequence[dict[str, Any]]], None]
 
 
@@ -70,12 +82,14 @@ async def collect_records(
     workspace_for: Callable[[Problem], Workspace] | None = None,
     min_abs_advantage: float | None = None,
     allow_partial: bool = False,
+    provenance: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Collect ``problem`` and return its ``(actor, critic)`` records.
 
     The collector's own ``async with`` lifecycle applies. A collection with failed
     expansions or critic predictions raises unless ``allow_partial`` keeps its
-    successful records.
+    successful records. ``provenance`` -- which step, batch, or policy collected the
+    problem -- is copied into every record's ``metadata["training"]``.
     """
     workspace = None if workspace_for is None else workspace_for(problem)
     async with collector:
@@ -86,9 +100,29 @@ async def collect_records(
             f"collection failed for problem {problem.id!r}: {dict(batch.stats)}"
         )
     records = batch.to_records(group_index, min_abs_advantage=min_abs_advantage)
+    if provenance is not None:
+        for record in records:
+            record["metadata"]["training"] = dict(provenance)
     actor = [r for r in records if r["metadata"][LANE_KEY] == "actor"]
     critic = [r for r in records if r["metadata"][LANE_KEY] == "critic"]
     return actor, critic
+
+
+async def hand_off(
+    step: int,
+    records: Sequence[dict[str, Any]],
+    *,
+    critic: StepCritic | None = None,
+    critic_sink: CriticSink | None = None,
+) -> None:
+    """End a collection step: give its critic records to the sink and close the
+    critic's step, at once."""
+    handoffs: list[Awaitable[Any]] = []
+    if critic_sink is not None:
+        handoffs.append(asyncio.to_thread(critic_sink, records))
+    if critic is not None:
+        handoffs.append(critic.end_step(step, records))
+    await asyncio.gather(*handoffs)
 
 
 __all__ = [
@@ -96,5 +130,7 @@ __all__ = [
     "CriticSink",
     "JsonlDirectory",
     "Problem",
+    "StepCritic",
     "collect_records",
+    "hand_off",
 ]

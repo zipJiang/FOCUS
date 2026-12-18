@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from inspect import isawaitable
 from typing import Any
 
-from focus.generation.parsing.base import ToolCall
+from focus.generation.dialects import ToolCall
 
 from .base import Tool, ToolError
 
@@ -21,11 +21,13 @@ async def dispatch(tools: Mapping[str, Tool], call: ToolCall, **context: object)
     model can read and react to.
     """
     tool = tools.get(call.name)
+    if call.raw is not None and (tool is not None or not call.name):
+        return f"error: {unreadable(call)}"
     if tool is None:
         available = ", ".join(tools) or "(none)"
         return f"Tool {call.name!r} does not exist. Available tools: {available}."
     try:
-        result = tool.call(call.arguments, **context)
+        result = tool.call(dict(call.arguments), **context)
         if isawaitable(result):
             result = await result
         return str(result)
@@ -33,6 +35,12 @@ async def dispatch(tools: Mapping[str, Tool], call: ToolCall, **context: object)
         return f"error: {exc}"
     except Exception as exc:  # a tool fault is fed back, not fatal, per qwen-agent
         return f"error calling {call.name!r}: {exc}"
+
+
+def unreadable(call: ToolCall) -> str:
+    """What to tell the model about a call whose arguments could not be decoded."""
+    what = f"the call to {call.name!r}" if call.name else "a tool call"
+    return f"{what} could not be read; write it in the tool-call format described"
 
 
 __all__ = ["dispatch"]

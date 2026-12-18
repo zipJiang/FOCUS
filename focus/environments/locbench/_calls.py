@@ -3,30 +3,25 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
+from typing import Any
 
 from .metrics import relative_path
 from .repository import MAX_HITS, READ_LINES
 
 
-def _integer(value: object) -> int:
-    # Match the tool schema coercion: fractional numbers are invalid, and bools
-    # remain bools so they cannot be mistaken for accepted integer arguments.
-    return value if isinstance(value, bool) else int(str(value).strip())
-
-
-def call_key(name: str, arguments: str) -> tuple[str, str]:
+def call_key(name: str, arguments: Mapping[str, Any]) -> tuple[str, str]:
     """Canonicalize valid defaults so omitted page sizes don't hide exact repeats."""
+    args = dict(arguments)
+    written = json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
     try:
-        args = json.loads(arguments)
-        if not isinstance(args, dict):
-            return name, arguments
         if name in {"list", "grep", "read"} and args.get("path") is not None:
             args["path"] = relative_path(args["path"], allow_root=name != "read")
         if name == "read":
-            args["start"] = _integer(args.get("start", 1))
-            args["lines"] = _integer(args.get("lines", READ_LINES))
+            _default(args, "start", 1)
+            _default(args, "lines", READ_LINES)
         elif name == "grep":
-            args["max_hits"] = _integer(args.get("max_hits", MAX_HITS))
+            _default(args, "max_hits", MAX_HITS)
             args.setdefault("path", None)
         if name == "grep" and args.get("path") in {None, "", "."}:
             args["path"] = None
@@ -35,4 +30,10 @@ def call_key(name: str, arguments: str) -> tuple[str, str]:
             args.setdefault("path", None)
         return name, json.dumps(args, sort_keys=True, ensure_ascii=False)
     except (TypeError, ValueError):
-        return name, arguments
+        return name, written
+
+
+def _default(args: dict[str, Any], key: str, value: int) -> None:
+    """An omitted (absent or null) page size reads as its default."""
+    if args.get(key) is None:
+        args[key] = value

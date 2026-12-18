@@ -29,7 +29,14 @@ from focus.generation import (
     SamplingParams,
     TokenId,
 )
-from focus.generation.parsing import ActionParser, TextActionParser, ToolTurn
+from focus.generation.actions import ActionReader
+from focus.generation.dialects import (
+    Dialect,
+    HermesDialect,
+    NativeDialect,
+    PlainDialect,
+    ToolTurn,
+)
 from focus.harness import (
     Agent,
     Env,
@@ -37,7 +44,10 @@ from focus.harness import (
     NullWorkspace,
     RolloutState,
     StepResult,
+    Submission,
     SubmitFields,
+    SubmitTool,
+    Tool,
     ToolEnv,
     Turn,
     TurnTag,
@@ -55,16 +65,14 @@ class DemoValue(Critic):
         return [0.0] * len(contexts)
 
 
-def test_format() -> PolicyFormat[str]:
-    return PolicyFormat("test", ChatCodec(FakeChatTokenizer()), TextActionParser())
+def test_format() -> PolicyFormat:
+    return PolicyFormat("test", PlainDialect(ChatCodec(FakeChatTokenizer())))
 
 
 test_format.__dict__["__test__"] = False
 
 
-def native_format(codec: Any) -> PolicyFormat[Any]:
-    from focus.generation.parsing import NativeToolCallParser
-
+def native_format(codec: Any) -> PolicyFormat:
     class EstimateTokenizer(FakeChatTokenizer):
         def encode(self, text: str, *, add_special_tokens: bool = True) -> list[int]:
             from focus.codec import _encode_text
@@ -83,9 +91,7 @@ def native_format(codec: Any) -> PolicyFormat[Any]:
                 raise KeyError(raw)
             return int(codec.encode_single_token(raw))
 
-    return PolicyFormat(
-        "native-test", ChatCodec(EstimateTokenizer()), NativeToolCallParser()
-    )
+    return PolicyFormat("native-test", NativeDialect(ChatCodec(EstimateTokenizer())))
 
 
 class FakeChatTokenizer:
@@ -152,7 +158,7 @@ class InexactBridge:
         return result
 
 
-class ScriptedGenerator(Policy[Any]):
+class ScriptedGenerator(Policy):
     """Returns scripted completions; records the prefix ids and params it was given."""
 
     def __init__(
@@ -316,15 +322,11 @@ class ToyEnv(Env[ToyState, str]):
 def toy_policy(
     gen: ScriptedGenerator,
     *,
-    parser: ActionParser[Any] | None = None,
-) -> Policy[Any]:
-    """The fakes as one model: the fake tokenizer's codec, a text parser by default."""
+    dialect: type[Dialect] = PlainDialect,
+) -> Policy:
+    """The fakes as one model: the fake tokenizer's codec, plain text by default."""
     return Policy(
-        format=PolicyFormat(
-            "custom",
-            ChatCodec(FakeChatTokenizer()),
-            parser if parser is not None else TextActionParser(),
-        ),
+        format=PolicyFormat("custom", dialect(ChatCodec(FakeChatTokenizer()))),
         complete=(gen).agenerate_tokens,
         exact=(gen).provides_exact_tokens,
         native=(gen).provides_native_tool_calls,
@@ -335,13 +337,14 @@ def toy_runner(
     gen: ScriptedGenerator,
     *,
     env: Env[Any, Any] | None = None,
-    parser: ActionParser[Any] | None = None,
+    dialect: type[Dialect] = PlainDialect,
+    reader: ActionReader[Any] | None = None,
     **kwargs: Any,
 ) -> Agent[Any, Any]:
     """A runner over the fakes, wired the way every harness test wires one.
 
     One place decides what "the standard toy rollout" is -- the fake tokenizer's codec,
-    a text parser, a one-line system prompt -- so a test that cares about compaction or
+    plain text, a one-line system prompt -- so a test that cares about compaction or
     scheduling names only the piece it is actually varying.
     """
     from focus.harness.agent import Execution
@@ -355,12 +358,12 @@ def toy_runner(
     }
     if execution:
         kwargs["execution"] = Execution(**execution)
-    # A test that names a parser means it: the agent uses it as given.
+    # A test that names a reader means it: the agent uses it as given.
     return Agent(
-        policy=toy_policy(gen, parser=parser),
+        policy=toy_policy(gen, dialect=dialect),
         env=env if env is not None else ToyEnv(),
         system_prompt="sys",
-        parser=parser,
+        reader=reader,
         **kwargs,
     )
 
@@ -398,6 +401,31 @@ def trainable_text(
     )
 
 
+def fake_dialect(cls: type[Dialect] = HermesDialect) -> Dialect:
+    """``cls`` over the char-per-id fake tokenizer (markers match as id sequences)."""
+    return cls(ChatCodec(FakeChatTokenizer()))
+
+
+def parse_turn(
+    text: str,
+    cls: type[Dialect] = HermesDialect,
+    *,
+    prefix: str = "",
+    stop_reason: str = "stop",
+) -> ToolTurn:
+    """``text`` read by ``cls`` as a completion -- the env-facing :class:`ToolTurn`.
+
+    The one-liner tool and env tests use where they used to call a parser on text.
+    ``prefix`` is the prompt the completion continued (e.g. ending in ``<think>``).
+    """
+    dialect = fake_dialect(cls)
+    return dialect.parse_tokens(
+        dialect.codec.encode(text),
+        prefix=dialect.codec.encode(prefix),
+        stop_reason=stop_reason,
+    ).turn
+
+
 def tool_call(name: str, **arguments: Any) -> str:
     """One Hermes ``<tool_call>`` block -- the dialect these tests generate in."""
     obj = json.dumps({"name": name, "arguments": arguments})
@@ -412,15 +440,30 @@ class SubmitState(SubmitFields):
 
 
 class SubmitEnv(ToolEnv[SubmitState]):
-    """A submit-aware env that scores 1.0 and counts the tool calls it dispatched.
+    """A submit-ending env that scores 1.0 and counts the tool calls it dispatched.
 
-    The state stores the answer and counts dispatched tool calls.
+    The env owns its ending: it registers ``submit`` (a :class:`SubmitTool`) beside
+    the tools it is given. The state stores the answer and counts dispatched calls.
     """
+
+    def __init__(
+        self,
+        tools: Sequence[Tool] = (),
+        *,
+        submit: Tool | None = None,
+        issue_penalty: float = 0.0,
+    ) -> None:
+        super().__init__(
+            [*tools, submit if submit is not None else SubmitTool()],
+            issue_penalty=issue_penalty,
+        )
 
     async def initial_state(self) -> SubmitState:
         return SubmitState()
 
-    def reward(self, state: SubmitState, turn: ToolTurn) -> float:
+    def reward(
+        self, state: SubmitState, turn: ToolTurn, submission: Submission
+    ) -> float:
         return 1.0
 
     def on_tool_calls(self, state: SubmitState, turn: ToolTurn) -> SubmitState:
@@ -475,7 +518,7 @@ class ShortBatchReward(Critic):
         return [1.0] * (len(contexts) - 1)
 
 
-class StalledGenerator(Policy[Any]):
+class StalledGenerator(Policy):
     """A generation backend that swallowed the request: it never answers.
 
     The counters are the assertion: ``calls`` says how many requests the bound let

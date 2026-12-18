@@ -79,7 +79,7 @@ def _top_dict(entry: Sequence[tuple[int, float]] | None) -> dict[str, float] | N
     return {str(token_id): float(logprob) for token_id, logprob in entry or ()} or None
 
 
-class TinkerPolicy(Policy[Any]):
+class TinkerPolicy(Policy):
     """Token generation over a ``tinker.SamplingClient``.
 
     :meth:`agenerate` ``await``s ``sample_async``; sync :meth:`generate` is the
@@ -91,7 +91,7 @@ class TinkerPolicy(Policy[Any]):
         sampling_client: tinker.SamplingClient,
         *,
         model: str,
-        format: PolicyFormat[Any] | None = None,
+        format: PolicyFormat | None = None,
         profile: str | None = None,
         default_params: SamplingParams | None = None,
     ):

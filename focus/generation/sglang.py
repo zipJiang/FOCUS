@@ -199,7 +199,7 @@ def _parse_sglang_output(
     )
 
 
-class SGLangPolicy(Policy[Any]):
+class SGLangPolicy(Policy):
     """Exact token generation through an independently hosted SGLang server.
 
     The policy owns sync and async httpx clients and speaks SGLang's native
@@ -212,7 +212,7 @@ class SGLangPolicy(Policy[Any]):
         *,
         model: str,
         base_url: str,
-        format: PolicyFormat[Any] | None = None,
+        format: PolicyFormat | None = None,
         profile: str | None = None,
         default_params: SamplingParams | None = None,
         api_key: str | None = None,

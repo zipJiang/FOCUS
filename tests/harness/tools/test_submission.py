@@ -6,17 +6,19 @@ from typing import Any
 
 import pytest
 
-from focus.generation.parsing import HermesToolCallParser
+from focus.generation.dialects import HermesDialect
 from focus.harness import (
     DEFAULT_FINISH_PROMPT,
     Agent,
     InMemoryWorkspace,
     StorageTool,
     SubmitTool,
+    ToolEnv,
 )
 from tests.helpers import (
     ScriptedGenerator,
     SubmitEnv,
+    SubmitState,
     complete,
     tool_call,
     toy_runner,
@@ -33,6 +35,16 @@ def store(value: str) -> str:
     return "r</think>" + tool_call("storage", operate="put", key="k", value=value)
 
 
+class _NoTerminalEnv(ToolEnv[SubmitState]):
+    """Registers no terminal tool, so a reply without a call is the ending."""
+
+    def __init__(self) -> None:
+        super().__init__([StorageTool()])
+
+    async def initial_state(self) -> SubmitState:
+        return SubmitState()
+
+
 def _runner(gen: ScriptedGenerator, **env_kwargs: Any) -> Agent[Any, Any]:
     """The submit env over one real tool: `storage`, which writes to the run's store.
 
@@ -44,7 +56,7 @@ def _runner(gen: ScriptedGenerator, **env_kwargs: Any) -> Agent[Any, Any]:
     return toy_runner(
         gen,
         env=SubmitEnv([StorageTool()], **env_kwargs),
-        parser=HermesToolCallParser(),
+        dialect=HermesDialect,
     )
 
 
@@ -145,12 +157,14 @@ async def test_reminders_do_not_change_state_or_consume_tool_budget():
 
 @pytest.mark.parametrize("name", [None, "submit", "final_answer"])
 async def test_default_finalization_supports_the_environments_terminal_action(name):
-    terminal = SubmitTool(name=name) if name is not None else None
     reply = "42" if name is None else tool_call(name, answer="42")
     gen = ScriptedGenerator(["r</think>" + reply])
-    result = await complete(
-        _runner(gen, submit=terminal), "q", max_steps=0, workspace=InMemoryWorkspace()
+    runner = (
+        toy_runner(gen, env=_NoTerminalEnv(), dialect=HermesDialect)
+        if name is None
+        else _runner(gen, submit=SubmitTool(name=name))
     )
+    result = await complete(runner, "q", max_steps=0, workspace=InMemoryWorkspace())
 
     assert result.done
     assert result.truncated

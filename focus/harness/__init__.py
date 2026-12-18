@@ -22,9 +22,8 @@ from focus.harness.tools import (
 )
 from focus.harness.tools.budget import RoundBudget
 from focus.harness.tools.environment import ToolEnv
-from focus.harness.tools.submission import SUBMIT, SubmitFields, SubmitTool
+from focus.harness.tools.submission import Submission, SubmitFields, SubmitTool
 from focus.harness.transcript import (
-    flatten_tool_calls,
     format_transcript,
 )
 from focus.harness.turn import Turn, TurnTag, logprob, trainable_logprobs
@@ -53,7 +52,7 @@ __all__ = [
     "RoundBudget",
     "Agent",
     "Execution",
-    "SUBMIT",
+    "Submission",
     "StepResult",
     "StorageTool",
     "SubmitFields",
@@ -69,7 +68,6 @@ __all__ = [
     "dispatch",
     "tool",
     "FunctionTool",
-    "flatten_tool_calls",
     "format_transcript",
     "logprob",
     "regions",

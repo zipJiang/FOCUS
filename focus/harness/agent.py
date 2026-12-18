@@ -39,8 +39,8 @@ from focus.generation import (
 from focus.generation._common import (
     merge_sampling_params,
 )
-from focus.generation.continuation import TokenChunkParser
-from focus.generation.parsing.base import ActionParser, TextActionParser
+from focus.generation.actions import ActionReader, reader_for
+from focus.generation.dialects import ParsedTurn
 from focus.generation.policy import Policy, PreparedPrompt
 from focus.harness.env import Env, StepResult
 from focus.harness.persistence import Checkpointer
@@ -126,44 +126,39 @@ class Execution:
             raise ValueError("retries must be nonnegative")
 
 
-def _action_parser(
-    policy: Policy[Any],
+def _action_reader(
+    policy: Policy,
     env: Env[Any, Any],
     context: ContextManager[Any],
-    parser: ActionParser[Any] | None,
-) -> ActionParser[Any]:
-    """The parser that turns ``policy``'s replies into actions.
+    reader: ActionReader[Any] | None,
+) -> ActionReader[Any]:
+    """The reader that turns ``policy``'s parsed replies into actions.
 
-    An explicit ``parser`` is used as given. Otherwise the policy format's own parser
-    is checked against the action kind the rollout needs -- the context manager's
-    (``Segments`` decides in token chunks) or else the environment's. Text and token
-    chunks can be read from any reply; a tool-call dialect cannot be invented, so a
-    format without one is refused where tool calls are needed. A parser or a rollout
-    that declares no kind is trusted.
+    An explicit ``reader`` is used as given. Otherwise the action kind comes from the
+    context manager (``Segments`` decides in token chunks), else the environment, else
+    the dialect (tool turns when it can express calls, text otherwise). Text and token
+    chunks can be read from any reply; tool calls cannot be invented, so a dialect
+    without them is refused where they are needed.
     """
-    chosen = parser
-    if chosen is None:
-        chosen = policy.format.parser
+    dialect = policy.format.dialect
+    if reader is None:
         wanted = context.action or env.action
-        if wanted is not None and chosen.action not in (None, wanted):
-            if wanted == "text":
-                chosen = TextActionParser()
-            elif wanted == "tokens":
-                chosen = TokenChunkParser()
-            else:
-                owner = context if context.action else env
-                raise ValueError(
-                    f"{type(owner).__name__} needs {wanted} actions, but the policy "
-                    + f"format parses {chosen.action} actions with "
-                    + f"{type(chosen).__name__}; pass parser=... or a format with a "
-                    + "tool-call dialect"
-                )
-    if chosen.requires_native_channel and not policy.provides_native_tool_calls:
+        if wanted is None:
+            wanted = "tool" if dialect.supports_tools else "text"
+        if wanted == "tool" and not dialect.supports_tools:
+            owner = context if context.action else env
+            raise ValueError(
+                f"{type(owner).__name__} needs tool actions, but the policy format's "
+                + f"{type(dialect).__name__} cannot express tool calls; pass "
+                + "reader=... or a format with a tool-call dialect"
+            )
+        reader = reader_for(wanted)
+    if dialect.requires_native_channel and not policy.provides_native_tool_calls:
         raise ValueError(
-            f"{type(chosen).__name__} needs a backend with a structured tool-call "
+            f"{type(dialect).__name__} needs a backend with a structured tool-call "
             + "channel"
         )
-    return chosen
+    return reader
 
 
 def _as_fold(turn: Turn[Any]) -> Turn[Any]:
@@ -186,9 +181,9 @@ class Agent[S, A]:
     while task state and workspace live in each RolloutState. The environment
     validates workspace requirements at initialization.
 
-    ``parser`` overrides how replies become actions; by default the agent adapts the
-    policy format's own parser to the action kind the context manager or
-    environment needs. ``finish_prompt`` defaults (``...``) to
+    ``reader`` overrides how parsed replies become actions; by default the agent
+    reads the action kind the context manager or environment needs.
+    ``finish_prompt`` defaults (``...``) to
     :data:`DEFAULT_FINISH_PROMPT`, or to no final-answer turn when the context manager
     ends without one, as ``Segments`` does.
     ``execution`` groups services, persistence, retries, resource budgets, and the
@@ -204,7 +199,7 @@ class Agent[S, A]:
     def __init__(
         self,
         *,
-        policy: Policy[A],
+        policy: Policy,
         env: Env[S, A],
         system_prompt: str,
         context: ContextManager[S] | None = None,
@@ -217,7 +212,7 @@ class Agent[S, A]:
         on_compaction_failure: Literal["raise", "end"] = "raise",
         execution: Execution | None = None,
         actor: bool = True,
-        parser: ActionParser[A] | None = None,
+        reader: ActionReader[A] | None = None,
     ) -> None:
         if on_compaction_failure not in ("raise", "end"):
             raise ValueError("on_compaction_failure must be 'raise' or 'end'")
@@ -229,8 +224,8 @@ class Agent[S, A]:
         self.actor = actor
         self.context: ContextManager[Any] = context or AppendOnly()
         self.context.check_policy(policy)
-        self._parser: ActionParser[A] = _action_parser(
-            policy, env, self.context, parser
+        self._reader: ActionReader[A] = _action_reader(
+            policy, env, self.context, reader
         )
         if self.context.max_tokens is not None:
             sampling_params = merge_sampling_params(
@@ -242,7 +237,7 @@ class Agent[S, A]:
         if branch_points is None:
             branch_points = self.context.branch_points()
         self._checkpoints = branch_points
-        self._policy: Policy[A] = policy
+        self._policy: Policy = policy
         self._env: Env[S, A] = env
         self._system_prompt: str = system_prompt
         self._sampling_params: SamplingParams | None = sampling_params
@@ -378,7 +373,7 @@ class Agent[S, A]:
         return self._env
 
     @property
-    def policy(self) -> Policy[A]:
+    def policy(self) -> Policy:
         """The model this agent drives, whole.
 
         Never copied: a fold derived from this agent drives the same object, so its
@@ -387,9 +382,9 @@ class Agent[S, A]:
         return self._policy
 
     @property
-    def parser(self) -> ActionParser[A]:
-        """How this agent turns a reply into its environment's action."""
-        return self._parser
+    def reader(self) -> ActionReader[A]:
+        """How this agent turns a parsed reply into its environment's action."""
+        return self._reader
 
     @property
     def tools(self) -> tuple[dict[str, Any], ...]:
@@ -402,20 +397,20 @@ class Agent[S, A]:
 
     # `T` is scoped to this method: a derived agent's task state is a fold's own
     # world, unrelated to the `S` this agent drives.
-    def derive[T](
+    def derive[T, B](
         self,
         *,
-        env: Env[T, A],
+        env: Env[T, B],
         system_prompt: str,
         max_steps: int,
         finish_prompt: str | None,
         sampling_params: SamplingParams | None = None,
         tools: Sequence[dict[str, Any]] | None = None,
-    ) -> Agent[T, A]:
+    ) -> Agent[T, B]:
         """The same agent over a different world: same policy, new env and prompt.
 
         A compaction sub-rollout shares this agent's policy and execution services.
-        It uses the new environment's action parser and tools, with its own prompt
+        It uses the new environment's action reader and tools, with its own prompt
         and step limit. Model clients stay with the caller.
 
         The derived agent uses AppendOnly: the fold is the thing
@@ -597,13 +592,19 @@ class Agent[S, A]:
                 )
         self.services.attach_budget(rs.owner, rs.budget)
         result = await self._generate(cond, params, owner=rs.owner)
-        self.context.record_reply(result, messages, self)
-        action = self._parser.parse(result)
+        parsed = self._policy.parse(
+            result,
+            prefix=tuple(result.prefix_tokens) or cond.tokens,
+            tools=self._tools,
+        )
+        self.context.record_reply(parsed, result, messages, self)
+        action = self._reader.read(parsed)
         origin = len(rs.turns)
         draft = self._turn(
             rs,
             cond.tokens,
             result,
+            parsed,
             deepcopy(merge_sampling_params(self.policy.default_params, params)),
         )
         current = replace(
@@ -675,6 +676,7 @@ class Agent[S, A]:
         rs: RolloutState[S],
         cond: tuple[int, ...],
         result: GenerateResult,
+        parsed: ParsedTurn,
         sampling_params: SamplingParams | None,
     ) -> Turn[S]:
         """Record one generate as a task turn.
@@ -686,12 +688,13 @@ class Agent[S, A]:
         is stored through :func:`_chained_prefix`, which changes no id and only lets the
         nested prefixes share the id *objects* they agree on.
 
-        ``exact`` is the backend's own claim *and* the parser's: a turn whose action was
-        never in its tokens is not a turn those tokens can be trained on, whatever the
-        backend says about the ids. The caveat then travels with the tokens down the
-        chain the packer already reads (``Turn.exact`` ->
+        ``exact`` is the backend's own claim *and* the dialect's: a turn whose action
+        was never in its tokens is not a turn those tokens can be trained on, whatever
+        the backend says about the ids. The caveat then travels with the tokens down
+        the chain the packer already reads (``Turn.exact`` ->
         :class:`~focus.harness.packing.PackedSequence`), so no consumer has to
-        learn about parsers to avoid training on one.
+        learn about dialects to avoid training on one. The dialect's spans and issues
+        are recorded beside the tokens for the same reason.
 
         Logprobs are opt-in and length-checked: a backend asked for none, or one that
         returned a count that does not match the completion, stores ``None`` rather
@@ -708,7 +711,9 @@ class Agent[S, A]:
             ),
             tokens=tokens,
             logprobs=lps if len(lps) == len(tokens) else None,
-            exact=result.exact_generation and self._parser.trainable,
+            exact=result.exact_generation and self._policy.format.dialect.trainable,
+            spans=parsed.spans,
+            issues=parsed.issues,
             sampling_params=sampling_params,
             tag="task",
             invocation_id=rs.invocation_id,

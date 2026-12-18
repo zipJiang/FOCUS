@@ -7,10 +7,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from focus.codec import ChatCodec
 from focus.generation import Policy, PolicyFormat
-from focus.generation.parsing import (
-    HermesToolCallParser,
-    QwenXMLToolCallParser,
-)
+from focus.generation.dialects import Dialect, HermesDialect, QwenXMLDialect
 from focus.harness import Agent
 from tests.helpers import FakeChatTokenizer, ScriptedGenerator, SubmitEnv, tool_call
 
@@ -36,15 +33,15 @@ class TemplateTokenizer(FakeChatTokenizer):
 async def test_feedback_preserves_task_history_and_final_submit(filename, max_steps):
     tokenizer = TemplateTokenizer(filename)
     codec = ChatCodec(tokenizer)
-    parser: HermesToolCallParser | QwenXMLToolCallParser
+    dialect: type[Dialect]
     if filename == "qwen35.jinja":
-        parser = QwenXMLToolCallParser()
+        dialect = QwenXMLDialect
         submit = (
             "<tool_call>\n<function=submit>\n"
             "<parameter=answer>42</parameter>\n</function>\n</tool_call>"
         )
     else:
-        parser = HermesToolCallParser()
+        dialect = HermesDialect
         submit = tool_call("submit", answer="42")
     gen = ScriptedGenerator(
         [
@@ -54,7 +51,7 @@ async def test_feedback_preserves_task_history_and_final_submit(filename, max_st
         ]
     )
     policy = Policy(
-        format=PolicyFormat(filename, codec, parser), complete=gen.agenerate_tokens
+        format=PolicyFormat(filename, dialect(codec)), complete=gen.agenerate_tokens
     )
     runner = Agent(
         policy=policy,

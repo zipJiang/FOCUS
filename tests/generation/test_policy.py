@@ -1,7 +1,7 @@
 """The Policy record: one model, and whether a rollout from it can train that model.
 
 The capability flags are declared in three different layers -- a generator says whether
-its ids are the model's own, a parser says whether the actions are in those ids, and
+its ids are the model's own, a dialect says whether the actions are in those ids, and
 :class:`Policy` is the one place the two are read together -- so the truth table is
 checked here rather than beside any one of them. What the *loop* then does with the
 answer is `tests/test_loop.py`; what a turn records under it is below.
@@ -21,11 +21,19 @@ from focus.generation import (
     PolicyFormat,
     SamplingParams,
 )
-from focus.generation.parsing import (
-    HermesToolCallParser,
-    NativeToolCallParser,
-    QwenXMLToolCallParser,
-    TextActionParser,
+from focus.generation.actions import (
+    ActionReader,
+    TextReader,
+    TokenChunkReader,
+    ToolTurnReader,
+)
+from focus.generation.dialects import (
+    HermesDialect,
+    MuseDialect,
+    NativeDialect,
+    ParsedTurn,
+    PlainDialect,
+    QwenXMLDialect,
 )
 from focus.harness import Agent
 from tests.helpers import (
@@ -63,12 +71,12 @@ def test_a_policy_is_trainable_only_when_both_halves_hold(
 ) -> None:
     """Both conditions are about one thing: are the recorded tokens what the policy did.
 
-    Exact ids from a parser reading a channel beside them is as untrainable as in-band
+    Exact ids from a dialect reading a channel beside them is as untrainable as in-band
     actions inside ids nobody can vouch for.
     """
-    # The native-parser rows need a channel-claiming backend, or `Policy` refuses
+    # The native-dialect rows need a channel-claiming backend, or `Policy` refuses
     # the pairing at construction before `trainable` can even be read.
-    generator: Policy[Any] = (
+    generator: Policy = (
         (ScriptedGenerator(["x"]) if in_band else _ChannelGenerator(["x"]))
         if exact_ids
         else _InexactGenerator(["x"])
@@ -76,8 +84,9 @@ def test_a_policy_is_trainable_only_when_both_halves_hold(
     policy = Policy(
         format=PolicyFormat(
             "custom",
-            ChatCodec(FakeChatTokenizer()),
-            TextActionParser() if in_band else NativeToolCallParser(),
+            (PlainDialect if in_band else NativeDialect)(
+                ChatCodec(FakeChatTokenizer())
+            ),
         ),
         complete=(generator).agenerate_tokens,
         exact=(generator).provides_exact_tokens,
@@ -87,18 +96,18 @@ def test_a_policy_is_trainable_only_when_both_halves_hold(
     assert policy.trainable is trainable
 
 
-def test_a_native_parser_on_a_channel_less_backend_is_refused_at_binding() -> None:
+def test_a_native_dialect_on_a_channel_less_backend_is_refused_at_binding() -> None:
     """The category error fails where the category is asserted, not on turn one.
 
-    Both claims are class-level facts -- the parser reads a structured channel, the
+    Both claims are class-level facts -- the dialect reads a structured channel, the
     backend declares none -- so `Policy` is the first place they meet and the last
-    place the mistake is cheap. The parser's own runtime error stays as the defense
+    place the mistake is cheap. The dialect's own runtime error stays as the defense
     for a hand-built `GenerateResult`, but a bound policy never reaches it.
     """
     with pytest.raises(ValueError, match="structured tool-call channel"):
         Policy(
             format=PolicyFormat(
-                "custom", ChatCodec(FakeChatTokenizer()), NativeToolCallParser()
+                "custom", NativeDialect(ChatCodec(FakeChatTokenizer()))
             ),
             complete=(ScriptedGenerator(["x"])).agenerate_tokens,
             exact=(ScriptedGenerator(["x"])).provides_exact_tokens,
@@ -106,11 +115,12 @@ def test_a_native_parser_on_a_channel_less_backend_is_refused_at_binding() -> No
         )
 
 
-def test_every_in_band_dialect_parser_declares_itself_trainable() -> None:
-    assert HermesToolCallParser().trainable
-    assert QwenXMLToolCallParser().trainable
-    assert TextActionParser().trainable
-    assert not NativeToolCallParser().trainable
+def test_every_in_band_dialect_declares_itself_trainable() -> None:
+    assert HermesDialect.trainable
+    assert QwenXMLDialect.trainable
+    assert MuseDialect.trainable
+    assert PlainDialect.trainable
+    assert not NativeDialect.trainable
 
 
 # -- what the runner does with it -----------------------------------------------------
@@ -119,7 +129,7 @@ def test_every_in_band_dialect_parser_declares_itself_trainable() -> None:
 class _ChannelGenerator(ScriptedGenerator):
     """A scripted backend that also opens the structured tool-call channel (empty).
 
-    Exact ids by inheritance -- what this fake is for is the *parser's* half of the
+    Exact ids by inheritance -- what this fake is for is the *dialect's* half of the
     trainability question, on a backend that answers its own half with "yes".
     """
 
@@ -136,16 +146,16 @@ class _ChannelGenerator(ScriptedGenerator):
 
 
 @pytest.mark.asyncio
-async def test_a_turn_is_not_exact_when_the_parser_reads_beside_the_tokens() -> None:
-    """The backend's claim is necessary, not sufficient: the parser has a veto.
+async def test_a_turn_is_not_exact_when_the_dialect_reads_beside_the_tokens() -> None:
+    """The backend's claim is necessary, not sufficient: the dialect has a veto.
 
     The scripted backends here report ``exact_generation=True`` (the ids really are the
-    ones they made up), and under a native parser the turn is still stamped inexact,
+    ones they made up), and under a native dialect the turn is still stamped inexact,
     because the action this turn took is not in those ids. The caveat then rides the
-    chain the packer already reads, so nothing downstream must know what a parser is.
+    chain the packer already reads, so nothing downstream must know what a dialect is.
     """
     native = await complete(
-        toy_runner(_ChannelGenerator(["stop"]), parser=NativeToolCallParser()),
+        toy_runner(_ChannelGenerator(["stop"]), dialect=NativeDialect),
         "q",
         max_steps=1,
     )
@@ -181,7 +191,7 @@ async def test_the_runner_sends_its_schemas_without_claiming_the_sampling_law() 
     budget quietly answering in 512. The blanks are what say "not this field".
     """
     gen = ScriptedGenerator(["done"])
-    runner = toy_runner(gen, env=SubmitEnv([]), parser=HermesToolCallParser())
+    runner = toy_runner(gen, env=SubmitEnv([]), dialect=HermesDialect)
 
     runner.policy.default_params = SamplingParams(max_tokens=6144, temperature=0.3)
     await complete(runner, "q", max_steps=1)
@@ -200,7 +210,7 @@ async def test_a_runners_own_sampling_params_survive_the_schemas() -> None:
     runner = toy_runner(
         gen,
         env=SubmitEnv([]),
-        parser=HermesToolCallParser(),
+        dialect=HermesDialect,
         sampling_params=SamplingParams(max_tokens=6144),
     )
 
@@ -228,9 +238,8 @@ def test_a_natively_called_turn_is_recorded_with_its_calls() -> None:
         native_tool_calls=(NativeToolCall("grep", '{"pattern": "x"}', "call_1"),),
     )
 
-    Policy(format=native_format(FakeChatTokenizer()), native=True).record_reply(
-        result, messages
-    )
+    policy = Policy(format=native_format(FakeChatTokenizer()), native=True)
+    messages.append(policy.format.reply(policy.parse(result), result))
 
     assert messages == [
         {
@@ -253,9 +262,9 @@ def test_a_natively_called_turn_is_recorded_with_its_calls() -> None:
 def test_a_turn_with_no_native_calls_is_the_plain_assistant_message() -> None:
     messages: list[Any] = []
 
-    Policy(format=test_format()).record_reply(
-        GenerateResult(tokens=(ord("o"),), text="o"), messages
-    )
+    policy = Policy(format=test_format())
+    result = GenerateResult(tokens=(ord("o"),), text="o")
+    messages.append(policy.format.reply(policy.parse(result), result))
 
     assert messages == [{"role": "assistant", "content": "o"}]
 
@@ -273,21 +282,16 @@ def test_a_policy_is_a_value_and_is_shared_rather_than_copied() -> None:
 def _hermes_policy() -> Any:
     from focus.backends import Policy, PolicyFormat
     from focus.codec import ChatCodec
-    from focus.generation.parsing import HermesToolCallParser
     from tests.helpers import FakeChatTokenizer, ScriptedGenerator
 
     gen = ScriptedGenerator(["go"])
-    format = PolicyFormat(
-        "m:hermes", ChatCodec(FakeChatTokenizer()), HermesToolCallParser()
-    )
+    format = PolicyFormat("m:hermes", HermesDialect(ChatCodec(FakeChatTokenizer())))
     return Policy(format=format, complete=gen.agenerate_tokens)
 
 
-def test_the_parser_follows_the_declared_action_kinds() -> None:
+def test_the_reader_follows_the_declared_action_kinds() -> None:
     from focus import Agent, Segments
-    from focus.backends import TokenChunkParser
     from focus.context.compaction._env import FoldEnv
-    from focus.generation.parsing import TextActionParser
     from tests.helpers import SubmitEnv, ToyEnv
 
     policy = _hermes_policy()
@@ -302,25 +306,28 @@ def test_the_parser_follows_the_declared_action_kinds() -> None:
 
     open_agent = Agent(policy=policy, env=Anything(), system_prompt="sys")
 
-    assert tool_agent.parser is policy.format.parser  # tools keep the dialect
-    assert isinstance(text_agent.parser, TextActionParser)
-    assert isinstance(chunk_agent.parser, TokenChunkParser)
-    assert open_agent.parser is policy.format.parser
-    # a fold over a tool world reads the dialect, whatever the task speaks
+    assert isinstance(tool_agent.reader, ToolTurnReader)
+    assert isinstance(text_agent.reader, TextReader)
+    assert isinstance(chunk_agent.reader, TokenChunkReader)
+    # an env that declares no kind gets what the dialect can express: tool turns
+    assert isinstance(open_agent.reader, ToolTurnReader)
+    # a fold over a tool world reads tool turns, whatever the task speaks
     fold = text_agent.derive(
         env=FoldEnv(()), system_prompt="s", max_steps=1, finish_prompt=None
     )
-    assert fold.parser is policy.format.parser
+    assert isinstance(fold.reader, ToolTurnReader)
 
 
 async def test_an_agent_never_copies_its_policy() -> None:
-    """Choosing a parser leaves the policy's identity, routing, and accounting alone."""
+    """Choosing a reader leaves the policy's identity, routing, and accounting alone."""
     from focus import Agent
     from focus.context.compaction._env import FoldEnv
     from tests.helpers import ToyEnv
 
     policy = _hermes_policy()
-    agent = Agent(policy=policy, env=ToyEnv(), system_prompt="sys", max_steps=1)
+    agent: Agent[Any, Any] = Agent(
+        policy=policy, env=ToyEnv(), system_prompt="sys", max_steps=1
+    )
     fold = agent.derive(
         env=FoldEnv(()), system_prompt="s", max_steps=1, finish_prompt=None
     )
@@ -331,32 +338,25 @@ async def test_an_agent_never_copies_its_policy() -> None:
     assert fold.services is agent.services
 
 
-def test_an_explicit_parser_wins_and_a_missing_dialect_is_refused() -> None:
+def test_an_explicit_reader_wins_and_a_missing_dialect_is_refused() -> None:
     from focus import Agent
-    from focus.backends import TextActionParser
-    from focus.generation.parsing import ActionParser, NativeToolCallParser
     from tests.helpers import ScriptedGenerator, SubmitEnv, ToyEnv, toy_policy
 
-    class Custom(ActionParser[str]):
-        def parse(self, result):
+    class Custom(ActionReader[str]):
+        def read(self, parsed: ParsedTurn) -> str:
             return "custom"
 
     policy = _hermes_policy()
     custom = Custom()
-    agent = Agent(policy=policy, env=ToyEnv(), system_prompt="s", parser=custom)
-    assert agent.parser is custom
-    # an explicit parser is the caller's choice, even against the env's declaration
-    hermes = policy.format.parser
-    explicit = Agent(policy=policy, env=ToyEnv(), system_prompt="s", parser=hermes)
-    assert explicit.parser is hermes
+    agent = Agent(policy=policy, env=ToyEnv(), system_prompt="s", reader=custom)
+    assert agent.reader is custom
+    # an explicit reader is the caller's choice, even against the env's declaration
+    tools: Any = ToolTurnReader()
+    explicit: Agent[Any, Any] = Agent(
+        policy=policy, env=ToyEnv(), system_prompt="s", reader=tools
+    )
+    assert explicit.reader is tools
 
-    text_policy = toy_policy(ScriptedGenerator(["go"]), parser=TextActionParser())
+    text_policy = toy_policy(ScriptedGenerator(["go"]), dialect=PlainDialect)
     with pytest.raises(ValueError, match="SubmitEnv needs tool actions"):
         Agent(policy=text_policy, env=SubmitEnv([]), system_prompt="s")
-    with pytest.raises(ValueError, match="structured tool-call channel"):
-        Agent(
-            policy=policy,
-            env=SubmitEnv([]),
-            system_prompt="s",
-            parser=NativeToolCallParser(),
-        )

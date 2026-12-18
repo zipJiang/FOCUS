@@ -71,7 +71,7 @@ def test_async_tinker_generator_generate(monkeypatch: pytest.MonkeyPatch) -> Non
     sampling_client.get_tokenizer.return_value.decode.return_value = "hello"
 
     engine = TinkerPolicy(
-        model="test-model", profile="text", sampling_client=sampling_client
+        model="test-model", profile="plain", sampling_client=sampling_client
     )
     sp = SamplingParams(
         temperature=0.3,
@@ -130,7 +130,7 @@ def test_async_tinker_generator_length_stop_and_no_logprobs(
     sampling_client.get_tokenizer.return_value.decode.return_value = "x"
 
     with TinkerPolicy(
-        model="test-model", profile="text", sampling_client=sampling_client
+        model="test-model", profile="plain", sampling_client=sampling_client
     ) as engine:
         out = engine.generate_tokens([1], SamplingParams())
 

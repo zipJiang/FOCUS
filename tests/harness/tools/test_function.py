@@ -55,9 +55,9 @@ def test_the_schema_comes_from_the_signature_and_docstring() -> None:
     assert tool_schema(search)["function"]["name"] == "search"
 
 
-async def test_calls_coerce_validate_and_receive_the_workspace() -> None:
+async def test_calls_validate_and_receive_the_workspace() -> None:
     workspace = InMemoryWorkspace()
-    reply = await search.call('{"query": "x", "top_k": "3"}', workspace=workspace)
+    reply = await search.call({"query": "x", "top_k": 3}, workspace=workspace)
     assert json.loads(reply) == {
         "query": "x",
         "top_k": 3,
@@ -71,6 +71,8 @@ async def test_calls_coerce_validate_and_receive_the_workspace() -> None:
         await search.call('{"query": "x", "bogus": 1}', workspace=workspace)
     with pytest.raises(ToolError, match="one of"):
         await search.call('{"query": "x", "mode": "loose"}', workspace=workspace)
+    with pytest.raises(ToolError, match="`top_k` must be an integer, got '3'"):
+        await search.call({"query": "x", "top_k": "3"}, workspace=workspace)
 
 
 async def test_names_annotations_and_sync_functions() -> None:
@@ -92,7 +94,7 @@ def test_unsupported_parameter_types_are_refused() -> None:
 
 
 async def test_function_tools_run_inside_a_tool_env() -> None:
-    from focus.generation.parsing import ToolCall, ToolTurn
+    from focus.generation.dialects import ToolCall, ToolTurn
 
     class Env(ToolEnv[None]):
         async def initial_state(self) -> None:
@@ -101,7 +103,7 @@ async def test_function_tools_run_inside_a_tool_env() -> None:
     env = Env([search])
     result = await env.step(
         None,
-        ToolTurn(text="", tool_calls=(ToolCall("search", '{"query": "q"}', "c1"),)),
+        ToolTurn(text="", tool_calls=(ToolCall("search", {"query": "q"}, "c1"),)),
         workspace=InMemoryWorkspace(),
     )
     assert json.loads(result.messages[0]["content"])["query"] == "q"

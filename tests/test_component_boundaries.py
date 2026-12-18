@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from focus.extend import InMemoryWorkspace, NullWorkspace
-from focus.generation.parsing import HermesToolCallParser
+from focus.generation.dialects import HermesDialect
 from focus.harness import BaseTool, Env, StepResult
 from focus.harness.workspace import StorageTool
 from tests.helpers import ScriptedGenerator, SubmitEnv, tool_call, toy_runner
@@ -62,7 +62,7 @@ async def test_tool_owned_validation_and_structural_tools_compose():
     runner = toy_runner(
         policy,
         env=SubmitEnv([NeedsNotes(), ExternalTool()]),
-        parser=HermesToolCallParser(),
+        dialect=HermesDialect,
     )
     with pytest.raises(ValueError, match="notes needs"):
         await runner.run_from("question")

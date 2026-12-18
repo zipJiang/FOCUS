@@ -14,11 +14,12 @@ from focus.backends import (
     PreparedPrompt,
     SamplingParams,
     TokenChunk,
-    TokenChunkParser,
 )
 from focus.execution import ExecutionServices
 from focus.generation import GenerateResult
-from tests.helpers import test_format
+from focus.generation.actions import TokenChunkReader
+from focus.generation.dialects import PlainDialect
+from tests.helpers import fake_dialect, test_format
 
 
 def stub(**kwargs: Any) -> Any:
@@ -33,7 +34,9 @@ def prepare(policy, messages, tools=()):
 
 
 def record(policy, result, messages):
-    AppendOnly(continuation=True).record_reply(result, messages, stub(policy=policy))
+    AppendOnly(continuation=True).record_reply(
+        policy.parse(result), result, messages, stub(policy=policy)
+    )
 
 
 async def generate(policy, tokens, params=None):
@@ -105,11 +108,11 @@ def test_intervening_messages_rejected_before_generation(role):
         prepare(policy, history)
 
 
-async def test_custom_parser_and_model_identity_are_independent_of_continuation():
+async def test_custom_dialect_and_model_identity_are_independent_of_continuation():
     policy = backend()
     result = GenerateResult(tokens=(42,), logprobs=[-0.2], stop_reason="stop")
     policy._complete = AsyncMock(return_value=result)
-    policy.format.parser.parse = Mock(return_value="custom action")
+    policy.format.dialect.parse = Mock(return_value="custom action")
     assert (policy.model, policy.served_model) == (
         "test-model",
         "served-model",
@@ -155,7 +158,8 @@ def test_default_format_renders_each_chat_turn_without_continuation_metadata():
     messages = [{"role": "user", "content": "problem"}]
     protocol = AppendOnly()
     runner = stub(policy=policy, tools=())
-    protocol.record_reply(GenerateResult(tokens=(42,)), messages, runner)
+    result = GenerateResult(tokens=(42,))
+    protocol.record_reply(policy.parse(result), result, messages, runner)
     assert "focus_continuation_tokens" not in messages[-1]
     assert protocol.prepare(
         stub(messages=messages), runner
@@ -163,20 +167,19 @@ def test_default_format_renders_each_chat_turn_without_continuation_metadata():
 
 
 @pytest.mark.parametrize("size", [1, 256, 512])
-def test_chunk_parser_boundary_and_natural_completion(size):
-    parser = TokenChunkParser()
+def test_chunk_reader_boundary_and_natural_completion(size):
+    reader = TokenChunkReader()
+    dialect = fake_dialect(PlainDialect)
     tokens = tuple(range(size))
-    assert parser.parse(
-        GenerateResult(tokens=tokens, stop_reason="length")
-    ) == TokenChunk(tokens, False)
-    assert parser.parse(
-        GenerateResult(tokens=tokens, stop_reason="stop")
-    ) == TokenChunk(tokens, True)
-    assert parser.parse(GenerateResult(tokens=(), stop_reason="stop")) == TokenChunk(
-        (), True
-    )
+
+    def chunk(tokens, stop_reason):
+        return reader.read(dialect.parse_tokens(tokens, stop_reason=stop_reason))
+
+    assert chunk(tokens, "length") == TokenChunk(tokens, False)
+    assert chunk(tokens, "stop") == TokenChunk(tokens, True)
+    assert chunk((), "stop") == TokenChunk((), True)
     with pytest.raises(ValueError, match="finish reason"):
-        parser.parse(GenerateResult(tokens=tokens, stop_reason="error"))
+        chunk(tokens, "error")
 
 
 @pytest.mark.parametrize("limit", [0, -1, True, 1.5])
@@ -344,7 +347,7 @@ def test_segments_sets_the_continuation_defaults_on_the_agent():
     from focus.extend import EveryDecision
     from tests.helpers import FakeChatTokenizer, ScriptedGenerator, ToyEnv, toy_policy
 
-    format = PolicyFormat("chunks", ChatCodec(FakeChatTokenizer()), TokenChunkParser())
+    format = PolicyFormat("chunks", PlainDialect(ChatCodec(FakeChatTokenizer())))
     policy = toy_policy(ScriptedGenerator(["go"]))
     policy = replace_format(policy, format)
     agent = Agent(policy=policy, env=ToyEnv(), system_prompt="sys", context=Segments(4))

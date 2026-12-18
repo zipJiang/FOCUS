@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from focus.backends import ChatCodec, Policy, PolicyFormat, QwenXMLToolCallParser
+from focus.backends import ChatCodec, Policy, PolicyFormat, QwenXMLDialect
 from focus.environments.browsercomp_plus import (
     BrowserFind,
     BrowserOpen,
@@ -29,7 +29,6 @@ from focus.environments.locbench import Gold, Repository
 from focus.environments.locbench import RunConfig as LocConfig
 from focus.environments.locbench import build_world as build_locbench_world
 from focus.environments.toolkit import SourceFile
-from focus.generation.parsing import ToolTurn
 from tests.helpers import FakeChatTokenizer, ScriptedGenerator
 
 
@@ -42,12 +41,10 @@ def call(name: str, **arguments: object) -> str:
     return f"<tool_call>\n<function={name}>\n{params}\n</function>\n</tool_call>"
 
 
-def policy(*completions: str) -> Policy[ToolTurn]:
+def policy(*completions: str) -> Policy:
     generator = ScriptedGenerator(completions, logprobs=-0.1)
     return Policy(
-        format=PolicyFormat(
-            "test", ChatCodec(FakeChatTokenizer()), QwenXMLToolCallParser()
-        ),
+        format=PolicyFormat("test", QwenXMLDialect(ChatCodec(FakeChatTokenizer()))),
         complete=generator.agenerate_tokens,
     )
 

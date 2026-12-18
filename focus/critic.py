@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from focus.generation.dialects import Dialect
     from focus.harness.rollout import AnyRollout
 
 type PredictFn = Callable[[Sequence[str]], Sequence[float] | Awaitable[Sequence[float]]]
@@ -31,6 +32,9 @@ class Critic(ABC):
     timeout: float | None = None
     #: Renders a checkpoint as the critic's input; ``None`` uses the transcript.
     render: Callable[[AnyRollout], str] | None = None
+    #: The actor's dialect, so the default transcript reads its messages (visible
+    #: text and flattened calls, no reasoning); ``None`` reads structured fields only.
+    dialect: Dialect | None = None
 
     @abstractmethod
     async def predict(self, contexts: Sequence[str]) -> Sequence[float]:
@@ -46,7 +50,7 @@ class Critic(ABC):
             return self.render(rollout)
         from focus.harness.transcript import format_transcript
 
-        return format_transcript(rollout.messages)
+        return format_transcript(rollout.messages, dialect=self.dialect)
 
     async def aclose(self) -> None:
         """Release clients; the default holds none."""
@@ -115,7 +119,49 @@ def _flatten(raw: Any) -> list[float]:
     return out
 
 
-class VLLMCritic(Critic):
+class HTTPCritic(Critic):
+    """A critic behind an HTTP server: the lazily built client both servers share.
+
+    The client is created on first use, so a critic built outside the event loop
+    that later scores with it binds to that loop. ``client`` injects a duck-typed
+    ``httpx.AsyncClient`` (tests).
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        http_timeout: float = 600.0,
+        timeout: float | None = None,
+        context: Callable[[AnyRollout], str] | None = None,
+        headers: dict[str, str] | None = None,
+        client: Any = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._http_timeout = http_timeout
+        self._headers = headers
+        self.timeout = timeout
+        self.render = context
+        self._client = client
+
+    def _http(self) -> Any:
+        if self._client is None:
+            import httpx
+
+            self._client = httpx.AsyncClient(
+                base_url=self._base_url,
+                headers=self._headers,
+                timeout=self._http_timeout,
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+
+class VLLMCritic(HTTPCritic):
     """A value model served by vLLM as a pooling model, over ``POST /pooling``.
 
     vLLM mounts ``/pooling`` at the server root, not under ``/v1``. Each input yields a
@@ -143,28 +189,16 @@ class VLLMCritic(Critic):
             raise ValueError(
                 f"reduce must be one of {sorted(_REDUCERS)}; got {reduce!r}"
             )
-        self._base_url = base_url.rstrip("/")
+        super().__init__(
+            base_url,
+            http_timeout=http_timeout,
+            timeout=timeout,
+            context=context,
+            headers={"Authorization": f"Bearer {api_key}"} if api_key else None,
+            client=client,
+        )
         self._model = model
-        self._api_key = api_key
         self._reduce = reduce
-        self._http_timeout = http_timeout
-        self.timeout = timeout
-        self.render = context
-        self._client = client  # injectable (duck-typed httpx.AsyncClient) for tests
-
-    def _headers(self) -> dict[str, str] | None:
-        return {"Authorization": f"Bearer {self._api_key}"} if self._api_key else None
-
-    def _http(self) -> Any:
-        if self._client is None:
-            import httpx
-
-            self._client = httpx.AsyncClient(
-                base_url=self._base_url,
-                headers=self._headers(),
-                timeout=self._http_timeout,
-            )
-        return self._client
 
     async def predict(self, contexts: Sequence[str]) -> list[float]:
         resp = await self._http().post(
@@ -181,11 +215,5 @@ class VLLMCritic(Critic):
         flat = _flatten(raw)
         return reduce(flat) if flat else 0.0
 
-    async def aclose(self) -> None:
-        if self._client is not None:
-            close = getattr(self._client, "aclose", None)
-            if close is not None:
-                await close()
 
-
-__all__ = ["Critic", "VLLMCritic"]
+__all__ = ["Critic", "HTTPCritic", "VLLMCritic"]

@@ -10,7 +10,7 @@ from focus import Collector, DirectBranchTd, Fifo, Phase, RewardConfig, Search
 from focus.estimation import Estimator
 from focus.execution import ExecutionServices
 from focus.extend import InMemoryWorkspace
-from focus.generation.parsing import HermesToolCallParser
+from focus.generation.dialects import HermesDialect
 from focus.harness import StorageTool
 from tests.helpers import DemoValue, ScriptedGenerator, SubmitEnv, tool_call, toy_runner
 
@@ -30,7 +30,7 @@ def collector(*, storage=False, **kwargs):
         toy_runner(
             generator,
             env=SubmitEnv([StorageTool()] if storage else []),
-            parser=HermesToolCallParser(),
+            dialect=HermesDialect,
         ),
         search=Search([Phase(Fifo(), 2, max_children=1)], max_concurrency=1),
         reward=RewardConfig(beta_step=0.5),

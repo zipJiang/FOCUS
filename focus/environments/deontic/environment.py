@@ -51,7 +51,7 @@ from focus.environments.toolkit import (
     SourceFile,
 )
 from focus.generation import SamplingParams
-from focus.generation.parsing import ToolTurn
+from focus.generation.dialects import ToolTurn
 from focus.generation.policy import Policy
 from focus.harness import (
     Agent,
@@ -63,7 +63,7 @@ from focus.harness import (
     ToolEnv,
     Workspace,
 )
-from focus.harness.tools.submission import submission_payload, submitted_call
+from focus.harness.tools.submission import Submission, SubmitTool
 
 # -- the case ------------------------------------------------------------------------
 
@@ -349,7 +349,11 @@ class DeonticState(SubmitFields, RoundBudget):
 
 
 class DeonticEnv(ToolEnv[DeonticState]):
-    """Statute world: tools spend the round's budget, ``submit`` answers."""
+    """Statute world: tools spend the round's budget, ``submit`` answers.
+
+    The env owns its ending: it registers its own :class:`SubmitTool` beside the
+    corpus tools it is given.
+    """
 
     def __init__(
         self,
@@ -360,7 +364,7 @@ class DeonticEnv(ToolEnv[DeonticState]):
         roll_call_budget: bool = False,
         **kwargs,
     ) -> None:
-        super().__init__(tools, **kwargs)
+        super().__init__([*tools, SubmitTool()], **kwargs)
         self._budget = budget
         # Production Deontic uses this as independent execution bookkeeping. Keep the
         # opt-in local to build_world: synthetic compaction generation deliberately
@@ -381,12 +385,13 @@ class DeonticEnv(ToolEnv[DeonticState]):
     async def initial_state(self) -> DeonticState:
         return DeonticState(calls_remaining=self._budget, calls_max=self._budget)
 
-    def _final_answer(self, turn: ToolTurn) -> str:
-        """The answer this turn ends on: the submitted field, else the visible text.
+    @staticmethod
+    def _final_answer(submission: Submission) -> str:
+        """The answer this episode ended on.
 
-        Deliberately the *same* chain `ToolEnv.on_submit` uses to fill `state.answer`,
-        so the reward scored in band and the answer the bench scores out of band cannot
-        disagree about what was answered.
+        Deliberately the *same* `Submission.answer` that `ToolEnv.on_submit` stores in
+        `state.answer`, so the reward scored in band and the answer the bench scores
+        out of band cannot disagree about what was answered.
 
         It is tempting to add `turn.reasoning` as a third fallback, because a thinking
         model that spends its whole token budget inside `<think>` ends with no visible
@@ -394,14 +399,14 @@ class DeonticEnv(ToolEnv[DeonticState]):
         for the in-band reward, so a tree would train on answers the benchmark records
         as abstentions. The budget is the thing to fix -- see `--max-tokens`.
         """
-        call = submitted_call(turn, self._submit)
-        payload = submission_payload(call, self._submit)
-        return str(payload.get(self.answer_field, ""))
+        return submission.answer or ""
 
-    def reward(self, state: DeonticState, turn: ToolTurn) -> float:
+    def reward(
+        self, state: DeonticState, turn: ToolTurn, submission: Submission
+    ) -> float:
         if self._scorer is None:
             return 0.0
-        return float(self._scorer(self._final_answer(turn)))
+        return float(self._scorer(self._final_answer(submission)))
 
     def on_tool_calls(self, state: DeonticState, turn: ToolTurn) -> DeonticState:
         calls = (*state.calls, *(c.name for c in turn.tool_calls))
@@ -470,7 +475,7 @@ class RunConfig:
     inside one is how this env is tested with no server at all.
     """
 
-    policy: Policy[ToolTurn]
+    policy: Policy
     tools: tuple[str, ...]
     max_steps: int
     call_budget: int

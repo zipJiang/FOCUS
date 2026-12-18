@@ -142,15 +142,13 @@ async def _collect_batch(
         workspace_for=workspace_for,
         min_abs_advantage=min_abs_advantage,
         allow_partial=allow_partial,
-    )
-    records = [*actor, *critic]
-    for record in records:
-        record["metadata"]["training"] = {
+        provenance={
             "batch_index": index,
             "problem_id": problem.id if problem.id is not None else index,
             "behavior_step": behavior_step,
-        }
-    return _CollectedBatch(index, behavior_step, records)
+        },
+    )
+    return _CollectedBatch(index, behavior_step, [*actor, *critic])
 
 
 async def _publish_sampler(training_client: Any) -> Any:

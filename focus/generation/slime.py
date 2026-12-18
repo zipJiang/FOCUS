@@ -28,7 +28,7 @@ from focus.generation.types import GenerateResult, SamplingParams, TokenId
 PostFn = Callable[..., Awaitable[Mapping[str, Any]]]
 
 
-class SlimePolicy(Policy[Any]):
+class SlimePolicy(Policy):
     """Token generation over an injected ``post`` against an SGLang ``/generate`` route.
 
     :meth:`agenerate` posts against the route; sync :meth:`generate` is the
@@ -42,7 +42,7 @@ class SlimePolicy(Policy[Any]):
         url: str,
         *,
         model: str,
-        format: PolicyFormat[Any] | None = None,
+        format: PolicyFormat | None = None,
         profile: str | None = None,
         default_params: SamplingParams | None = None,
         headers: Mapping[str, str] | None = None,

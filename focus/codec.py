@@ -13,7 +13,7 @@ both the generation backends and the harness can build on it without an import c
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 #: One chat message: ``{"role": ..., "content": ...}``, and whatever else that role's
@@ -101,6 +101,23 @@ class ChatCodec:
 
     def __init__(self, tokenizer: HFTokenizer) -> None:
         self._tokenizer = tokenizer
+        self._fast_decode = _backend_decoder(tokenizer)
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        #: Whether decoding a sequence equals concatenating the decodes of its runs
+        #: between added tokens -- true of byte-level BPE (Qwen, Muse), whose decoder
+        #: maps each token to bytes independently. Lets a reader reuse the pieces it
+        #: already decoded instead of decoding the whole completion again.
+        self.piecewise_decode = self._fast_decode is not None and (
+            type(getattr(backend, "decoder", None)).__name__ == "ByteLevel"
+        )
+        added = getattr(tokenizer, "added_tokens_decoder", {}) or {}
+        #: Ids ``skip_special_tokens`` drops.
+        self.special_ids = frozenset(
+            [
+                *(i for i, token in added.items() if getattr(token, "special", False)),
+                *(getattr(tokenizer, "all_special_ids", ()) or ()),
+            ]
+        )
 
     @property
     def tokenizer(self) -> HFTokenizer:
@@ -124,6 +141,8 @@ class ChatCodec:
     def decode(
         self, tokens: Sequence[int], *, skip_special_tokens: bool = False
     ) -> str:
+        if self._fast_decode is not None:
+            return self._fast_decode(list(tokens), skip_special_tokens)
         return self._tokenizer.decode(
             list(tokens), skip_special_tokens=skip_special_tokens
         )
@@ -157,6 +176,32 @@ class ChatCodec:
                 return_tensors=None,
             )
         )
+
+
+def _backend_decoder(tokenizer: Any) -> Callable[[list[int], bool], str] | None:
+    """The fast tokenizer's Rust decoder, when it decodes exactly as ``decode`` does.
+
+    HuggingFace's Python ``decode`` type-checks every id before handing the list to
+    the Rust ``backend_tokenizer`` -- several times the cost of decoding itself, paid
+    on every completion a dialect reads. With tokenization-space cleanup off (the
+    default for byte-level BPE), the wrapper adds nothing else, so the backend is used
+    directly -- but only after agreeing with ``decode`` on a sample of the vocabulary
+    and every added token, so a tokenizer that customizes decoding keeps its own path.
+    """
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or getattr(tokenizer, "clean_up_tokenization_spaces", False):
+        return None
+    added = sorted(getattr(tokenizer, "added_tokens_decoder", {}) or {})
+    sample = [*range(512), *added[:256]]
+    try:
+        for skip in (False, True):
+            fast = backend.decode(sample, skip_special_tokens=skip)
+            if fast != tokenizer.decode(sample, skip_special_tokens=skip):
+                return None
+    except Exception:
+        return None
+    decode = backend.decode
+    return lambda ids, skip: str(decode(ids, skip_special_tokens=skip))
 
 
 __all__ = ["ChatCodec", "HFTokenizer", "Message", "TextCodec"]

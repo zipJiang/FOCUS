@@ -1,12 +1,25 @@
-"""Model policies: preparation, generation, decoding and action parsing.
+"""Model policies: preparation, generation, dialects, and action reading.
 
 Token-native policies retain exact input and output IDs. Corporate API policies send
 structured messages and report estimated IDs as inexact, suitable for evaluation.
 """
 
-from focus.generation.continuation import (
+from focus.generation.actions import (
+    ActionKind,
+    ActionReader,
+    TextReader,
     TokenChunk,
-    TokenChunkParser,
+    TokenChunkReader,
+    ToolTurnReader,
+)
+from focus.generation.dialects import (
+    Dialect,
+    Issue,
+    ParsedTurn,
+    Span,
+    ToolCall,
+    ToolTurn,
+    register_dialect,
 )
 from focus.generation.openai_chat import OpenAIChatPolicy
 from focus.generation.openai_responses import OpenAIResponsesPolicy
@@ -39,7 +52,18 @@ __all__ = [
     "GenerateResult",
     "NativeToolCall",
     "SamplingParams",
+    "ActionKind",
+    "ActionReader",
+    "Dialect",
+    "Issue",
+    "ParsedTurn",
+    "Span",
+    "TextReader",
     "TokenChunk",
-    "TokenChunkParser",
+    "TokenChunkReader",
+    "ToolCall",
+    "ToolTurn",
+    "ToolTurnReader",
+    "register_dialect",
     "TokenId",
 ]

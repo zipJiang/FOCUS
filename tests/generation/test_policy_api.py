@@ -22,7 +22,7 @@ from focus.backends import (
 )
 from focus.extend import NullWorkspace
 from focus.generation import GenerateResult, NativeToolCall
-from focus.generation.parsing import TextActionParser
+from focus.generation.dialects import PlainDialect
 from focus.harness import format_transcript
 from tests.generation.test_openai_chat import (
     _response as chat_response,
@@ -47,17 +47,18 @@ from tests.helpers import FakeChatTokenizer, SubmitEnv, native_format, test_form
 
 
 @pytest.mark.parametrize(
-    ("model", "parser"),
+    ("model", "dialect"),
     [
-        ("Qwen/Qwen3.5-9B", "QwenXMLToolCallParser"),
-        ("Qwen/Qwen2.5-7B-Instruct", "HermesToolCallParser"),
+        ("Qwen/Qwen3.5-9B", "QwenXMLDialect"),
+        ("Qwen/Qwen2.5-7B-Instruct", "HermesDialect"),
+        ("meta-models/Muse-Glimmer-30B", "MuseDialect"),
     ],
 )
-def test_known_formats_bind_the_tokenizer_once(model: str, parser: str) -> None:
+def test_known_formats_bind_the_tokenizer_once(model: str, dialect: str) -> None:
     tokenizer = FakeChatTokenizer()
     format = PolicyFormat.resolve(model, tokenizer=tokenizer)
     assert format.codec.tokenizer is tokenizer
-    assert type(format.parser).__name__ == parser
+    assert type(format.dialect).__name__ == dialect
 
 
 def test_custom_format_is_explicit_and_prepared_identity_is_checked() -> None:
@@ -127,8 +128,9 @@ async def test_vllm_sends_prepared_tokens_and_separate_serving_alias(
     assert result.exact_generation
     assert policy.trainable
     history: list[dict[str, Any]] = []
-    policy.record_reply(result, history)
-    assert result.text == "x"
+    history.append(policy.format.reply(policy.parse(result), result))
+    # the history is the generated ids decoded, never the server's text
+    assert history[-1]["content"] == "x"
     assert policy.model == "artifact"
     forbidden: dict[str, Any] = {"model": "different"}
     with pytest.raises(TypeError, match="model"):
@@ -139,7 +141,7 @@ def test_tinker_uses_client_tokenizer_and_rejects_an_unrelated_binding() -> None
     client = MagicMock()
     tokenizer = FakeChatTokenizer()
     client.get_tokenizer.return_value = tokenizer
-    policy = TinkerPolicy(client, model="custom", profile="text")
+    policy = TinkerPolicy(client, model="custom", profile="plain")
     assert policy.format.codec.tokenizer is tokenizer
     client.get_tokenizer.assert_called_once()
     with pytest.raises(ValueError, match="client's tokenizer"):
@@ -152,7 +154,7 @@ async def test_native_tools_errors_nudges_and_forks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     wire: Any
-    policy: Policy[Any]
+    policy: Policy
     if backend == "chat":
         wire = chat_wire(
             monkeypatch,
@@ -290,7 +292,7 @@ def test_native_format_cannot_be_bound_to_token_backend() -> None:
         Policy(format=native_format(FakeChatTokenizer()))
     with pytest.raises(ValueError, match="native format"):
         OpenAIChatPolicy(model="corporate", format=test_format())
-    assert isinstance(test_format().parser, TextActionParser)
+    assert isinstance(test_format().dialect, PlainDialect)
 
 
 @pytest.mark.parametrize("call_id", ["wrong", ""])
@@ -305,7 +307,7 @@ async def test_native_history_refuses_unmatched_tool_results(call_id: str) -> No
         native_tool_calls=(NativeToolCall("missing", "{}", "c1"),),
         exact_generation=False,
     )
-    policy.record_reply(result, messages)
+    messages.append(policy.format.reply(policy.parse(result), result))
     assert messages[-1]["content"] == "visible response"
     messages.append({"role": "tool", "content": "output", "tool_call_id": call_id})
     with pytest.raises(ValueError, match=r"Unmatched|missing tool_call_id"):
@@ -358,7 +360,7 @@ async def test_native_reminder_and_final_attempt_are_api_valid(
     backend, valid, monkeypatch
 ):
     wire: Any
-    policy: Policy[Any]
+    policy: Policy
     if backend == "chat":
         wire = chat_wire(monkeypatch, chat_response("draft"))
         policy = OpenAIChatPolicy(

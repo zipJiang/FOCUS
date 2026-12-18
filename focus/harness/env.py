@@ -65,7 +65,7 @@ class Env[S, A](ABC):
     """
 
     #: The action kind :meth:`step` expects: ``"text"`` (the reply's text; the
-    #: default), ``"tool"`` (a :class:`~focus.generation.parsing.ToolTurn`), or
+    #: default), ``"tool"`` (a :class:`~focus.generation.dialects.ToolTurn`), or
     #: ``None`` for whatever the agent's parser produces. A text environment reads text
     #: even from a policy whose format parses tool calls; a tool environment needs a
     #: tool-call parser.
@@ -81,7 +81,7 @@ class Env[S, A](ABC):
     ) -> StepResult[S]:
         """Apply ``action`` to ``state`` and return the transition.
 
-        ``action`` is already decoded (an ``ActionParser`` produced it from the model
+        ``action`` is already decoded (an ``ActionReader`` chose it from the model
         output) -- ``step`` never calls a model. Do not mutate ``state`` in place; the
         next state in the :class:`StepResult` keeps branches independent. ``workspace``
         is the rollout's durable scratch space, passed per call so tools write to *this*

@@ -40,11 +40,23 @@ completion sat inside a re-render.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from focus.generation import TokenId
+from focus.generation.dialects import Issue, Span, SpanKind
 from focus.harness.turn import Turn, TurnTag
+
+#: Whether the tokens of one dialect span are trained on. ``None`` trains on every
+#: generated token, which is the default and what an all-or-nothing trainer expects.
+type SpanMask = Callable[[Span], bool]
+
+
+def train_on(*kinds: SpanKind) -> SpanMask:
+    """A mask that trains only on spans of ``kinds`` -- e.g. ``train_on("text",
+    "call")`` leaves reasoning and markup in context but out of the loss."""
+    allowed = frozenset(kinds)
+    return lambda span: span.kind in allowed
 
 
 @dataclass(frozen=True)
@@ -76,6 +88,9 @@ class PackedSequence:
     spans: tuple[tuple[int, int, int], ...] = ()
     #: Keep malformed compaction supervision even below an advantage cutoff.
     retain_for_training: bool = False
+    #: ``(turn_index, issue)`` for every format issue a packed turn's dialect reported
+    #: -- what a trainer filters or a monitor counts.
+    issues: tuple[tuple[int, Issue], ...] = ()
     actor: bool = True
     invocation_id: str = "root"
     format_id: str = ""
@@ -86,7 +101,9 @@ def _scored(turn: Turn[object]) -> bool:
     return turn.logprobs is not None and len(turn.logprobs) == len(turn.tokens)
 
 
-def regions(turns: Sequence[Turn[object]]) -> tuple[PackedSequence, ...]:
+def regions(
+    turns: Sequence[Turn[object]], *, mask: SpanMask | None = None
+) -> tuple[PackedSequence, ...]:
     """The regions of a turn log: fewest packs such that each is a cache-hit chain.
 
     *The* region notion in this codebase: an edge is a slice of the turn log, and its
@@ -102,6 +119,10 @@ def regions(turns: Sequence[Turn[object]]) -> tuple[PackedSequence, ...]:
     positions no reader counts:
     :attr:`PackedSequence.trainable` says which are real, and the strict reading goes
     through the turn-level helpers in :mod:`focus.harness.turn` instead.
+
+    ``mask`` narrows what is trainable *within* a generation, by the spans the dialect
+    recorded (see :func:`train_on`). A turn with no spans keeps every generated token;
+    masked tokens stay in :attr:`PackedSequence.tokens` as context.
     """
     packs: list[PackedSequence] = []
     # A *tuple*, not a list: every turn is tested against the whole running pack (the
@@ -147,6 +168,9 @@ def regions(turns: Sequence[Turn[object]]) -> tuple[PackedSequence, ...]:
                 tag=tag,
                 spans=tuple(spans),
                 retain_for_training=any(turns[i].compaction_issue for i, _, _ in spans),
+                issues=tuple(
+                    (i, issue) for i, _, _ in spans for issue in turns[i].issues
+                ),
             )
         )
         tokens, trainable, spans = (), [], []
@@ -181,7 +205,7 @@ def regions(turns: Sequence[Turn[object]]) -> tuple[PackedSequence, ...]:
         start = len(turn.prefix)
         tokens = turn.prefix + turn.tokens
         trainable += [False] * (start - n)
-        trainable += [turn.actor] * len(turn.tokens)
+        trainable += _trainable(turn, mask)
         spans.append((index, start, start + len(turn.tokens)))
         exact = exact and turn.exact
         previous = turn
@@ -189,4 +213,15 @@ def regions(turns: Sequence[Turn[object]]) -> tuple[PackedSequence, ...]:
     return tuple(packs)
 
 
-__all__ = ["PackedSequence", "regions"]
+def _trainable(turn: Turn[object], mask: SpanMask | None) -> list[bool]:
+    """Per generated token: the actor's, narrowed by ``mask`` over the turn's spans."""
+    flags = [turn.actor] * len(turn.tokens)
+    if mask is None or not turn.actor or not turn.spans:
+        return flags
+    for span in turn.spans:
+        if not mask(span):
+            flags[span.start : span.end] = [False] * len(span)
+    return flags
+
+
+__all__ = ["PackedSequence", "SpanMask", "regions", "train_on"]

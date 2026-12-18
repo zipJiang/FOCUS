@@ -48,12 +48,12 @@ class NativeToolCall:
     """One call a backend returned *as structure* rather than as text in the completion.
 
     The generation-layer twin of
-    :class:`~focus.generation.parsing.ToolCall`, and deliberately not that
+    :class:`~focus.generation.dialects.ToolCall`, and deliberately not that
     class:
     this layer knows nothing about the harness, and a backend must be able to report
     what the API gave it without importing an env's vocabulary.
-    ``arguments`` is the JSON object *text* verbatim, the same shape a
-    ``<tool_call>`` body decodes to, so both roads reach ``verify_args`` unchanged.
+    ``arguments`` is the JSON object *text* verbatim; the native dialect decodes it,
+    and sends it back verbatim in the history.
     ``call_id`` is the API's own id for the call, kept because a re-rendered history
     has to quote it back.
     """

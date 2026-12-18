@@ -7,8 +7,9 @@ whether to compact it first (:meth:`ContextManager.should_compact`, then
 turns, the context version, a branch-point effect -- so a manager only produces the
 new context.
 
-:class:`AppendOnly` keeps the whole transcript; :class:`Segments` continues one
-assistant response in exact token segments;
+:class:`AppendOnly` keeps the whole transcript (re-rendered each turn, or -- with
+``exact_append=True`` -- extended by exact tokens so a rollout packs into one training
+sequence); :class:`Segments` continues one assistant response in exact token segments;
 :class:`~focus.context.compaction.Summarize` folds the transcript into notes when a
 :class:`~focus.context.triggers.Trigger` fires. :class:`ContextTools` lets the model
 edit its own context through tools.
@@ -16,21 +17,22 @@ edit its own context through tools.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from focus.branching import BranchPoints, EveryDecision, SparseCheckpoints
 from focus.codec import Message
 from focus.context.triggers import Trigger
 from focus.execution import Usage
-from focus.generation import GenerateResult, PreparedPrompt
-from focus.generation.parsing.base import ActionKind, ToolTurn
+from focus.generation import GenerateResult, PolicyFormat, PreparedPrompt
+from focus.generation.actions import ActionKind
+from focus.generation.dialects import AppendError, ParsedTurn, ToolTurn
 from focus.harness.env import StepResult
 from focus.harness.rollout import AnyRollout
-from focus.harness.tools.dispatch import tool_reply
+from focus.harness.tools.dispatch import tool_reply, unreadable
 from focus.harness.turn import Effect, Turn
 from focus.harness.workspace import Workspace
 
@@ -138,6 +140,14 @@ class ContextManager[S]:
     #: ``"tokens"`` for exact segments, ``"tool"`` for context operations the model
     #: calls. ``None`` leaves it to :attr:`~focus.harness.env.Env.action`.
     action: ActionKind | None = None
+    #: Build each prompt by *appending* to the last one -- its exact prefix, its exact
+    #: completion, then the dialect's rendering of what followed -- instead of
+    #: re-rendering the conversation. Every turn of a rollout then chains, so the
+    #: rollout packs into one training sequence, and the model conditions on exactly
+    #: what it generated (a template that strips earlier reasoning no longer does).
+    #: Falls back to a re-render after a fold or context edit, when the tool schemas
+    #: change (a final-answer turn), or when the template cannot be appended to.
+    exact_append: bool = False
 
     @property
     def manages_context(self) -> bool:
@@ -151,7 +161,7 @@ class ContextManager[S]:
         """Where search may continue when the agent is given no branch points."""
         return SparseCheckpoints()
 
-    def check_policy(self, policy: Policy[Any]) -> None:
+    def check_policy(self, policy: Policy) -> None:
         """Refuse a policy this manager cannot render for; the agent calls it once."""
 
     def should_compact(self, rs: AnyRollout, prompt: Sequence[int]) -> bool:
@@ -175,18 +185,67 @@ class ContextManager[S]:
         tools: Sequence[dict[str, Any]] | None = None,
     ) -> PreparedPrompt:
         """Render this branch's context; ``tools`` overrides the agent's schemas."""
-        return agent.policy.prepare(
-            rs.messages, tools=agent.tools if tools is None else tools
+        schemas = agent.tools if tools is None else tuple(tools)
+        # Tool schemas render into the system prompt, so a turn offered different
+        # ones (a final-answer turn) cannot extend the chain.
+        if self.exact_append and (tools is None or schemas == agent.tools):
+            appended = self._append(rs, agent, schemas)
+            if appended is not None:
+                return appended
+        return agent.policy.prepare(rs.messages, tools=schemas)
+
+    def _append(
+        self,
+        rs: AnyRollout,
+        agent: Agent[Any, Any],
+        schemas: Sequence[dict[str, Any]],
+    ) -> PreparedPrompt | None:
+        """The last turn's exact prefix and completion, extended by what followed.
+
+        ``None`` when the chain cannot continue: no earlier task turn in this context
+        version, or a template the dialect cannot append to.
+        """
+        last = rs.turns[-1] if rs.turns else None
+        if (
+            last is None
+            or last.tag != "task"
+            or last.context_version != rs.context_version
+            or last.invocation_id != rs.invocation_id
+        ):
+            return None
+        index = next(
+            (
+                i
+                for i in reversed(range(len(rs.messages)))
+                if rs.messages[i].get("role") == "assistant"
+            ),
+            None,
+        )
+        if index is None:
+            return None
+        history, new = rs.messages[: index + 1], rs.messages[index + 1 :]
+        try:
+            tail = agent.policy.format.dialect.append_tokens(
+                last.tokens, history, new, schemas
+            )
+        except AppendError:
+            return None
+        return PreparedPrompt(
+            (*last.prefix, *last.tokens, *tail),
+            agent.policy.format,
+            deepcopy(tuple(rs.messages)),
+            deepcopy(tuple(schemas)),
         )
 
     def record_reply(
         self,
+        parsed: ParsedTurn,
         result: GenerateResult,
         messages: list[Message],
         agent: Agent[Any, Any],
     ) -> None:
-        """Append the generated reply to the branch's live conversation."""
-        agent.policy.record_reply(result, messages)
+        """Append the parsed reply, as its dialect records it, to the conversation."""
+        messages.append(agent.policy.format.reply(parsed, result))
 
     def schemas(self) -> tuple[dict[str, Any], ...]:
         return ()
@@ -233,20 +292,29 @@ class ContextManager[S]:
 class AppendOnly(ContextManager[Any]):
     """Retain context as chat turns or exact segments of one assistant response.
 
-    ``continuation=True`` preserves original generated token IDs between requests.
-    It requires an exact token-input policy and uninterrupted assistant output.
+    ``exact_append=True`` extends each prompt by exact tokens instead of re-rendering
+    (see :attr:`ContextManager.exact_append`). ``continuation=True`` instead continues
+    *one* assistant response across requests, preserving its token IDs; it requires
+    uninterrupted assistant output. Both require an exact token-input policy.
     """
 
-    def __init__(self, *, continuation: bool = False) -> None:
+    def __init__(
+        self, *, continuation: bool = False, exact_append: bool = False
+    ) -> None:
+        if continuation and exact_append:
+            raise ValueError("continuation already appends exact tokens")
         self.continuation = continuation
+        self.exact_append = exact_append
         # Each decision continues one reply, so it is read as an exact token chunk.
         self.action: ActionKind | None = "tokens" if continuation else None
 
-    def check_policy(self, policy: Policy[Any]) -> None:
-        if self.continuation and (
+    def check_policy(self, policy: Policy) -> None:
+        if (self.continuation or self.exact_append) and (
             not policy.provides_exact_tokens or policy.provides_native_tool_calls
         ):
-            raise ValueError("Token continuation requires an exact token-input policy")
+            raise ValueError(
+                "Exact token appending requires an exact token-input policy"
+            )
 
     async def initialize(self, rs: AnyRollout, agent: Agent[Any, Any]) -> AnyRollout:
         self.check_policy(agent.policy)
@@ -274,8 +342,8 @@ class AppendOnly(ContextManager[Any]):
                 type(token) is not int for token in tokens
             ):
                 raise ValueError("Continuation metadata must contain integer token IDs")
-            if message.get("content") != agent.policy.decode(
-                tokens, skip_special_tokens=True
+            if message.get("content") != _recorded_content(
+                agent.policy.format, tuple(tokens)
             ):
                 raise ValueError(
                     "Continuation text was edited; its token IDs are unchanged"
@@ -311,6 +379,7 @@ class AppendOnly(ContextManager[Any]):
 
     def record_reply(
         self,
+        parsed: ParsedTurn,
         result: GenerateResult,
         messages: list[Message],
         agent: Agent[Any, Any],
@@ -322,9 +391,19 @@ class AppendOnly(ContextManager[Any]):
             or result.native_output
         ):
             raise ValueError("Token continuation requires an exact text completion")
-        super().record_reply(result, messages, agent)
+        super().record_reply(parsed, result, messages, agent)
         if self.continuation:
             messages[-1]["focus_continuation_tokens"] = tuple(result.tokens)
+
+
+@lru_cache(maxsize=4096)
+def _recorded_content(format: PolicyFormat, tokens: tuple[int, ...]) -> Any:
+    """The ``content`` a segment of ``tokens`` was recorded with, memoized.
+
+    Every prompt re-checks every earlier segment of the response, so without this a
+    long continuation would re-parse its whole past on every turn.
+    """
+    return format.reply(format.dialect.parse_tokens(tokens)).get("content")
 
 
 class Segments(AppendOnly):
@@ -415,12 +494,9 @@ class ContextTools(ContextManager[Any]):
                     raise ContextError(
                         "issue context operations separately from task tools"
                     )
-                try:
-                    arguments = json.loads(call.arguments)
-                except ValueError as exc:
-                    raise ContextError(str(exc)) from exc
-                if not isinstance(arguments, dict):
-                    raise ContextError("tool arguments must be an object")
+                if call.raw is not None:
+                    raise ContextError(unreadable(call))
+                arguments = dict(call.arguments)
                 contract = contracts[call.name]
                 missing = set(contract.get("required", ())) - arguments.keys()
                 if missing:

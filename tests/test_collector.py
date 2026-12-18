@@ -23,7 +23,7 @@ from focus.generation import (
     PolicyFormat,
     SamplingParams,
 )
-from focus.generation.parsing import TextActionParser
+from focus.generation.dialects import PlainDialect
 from focus.harness import Agent, Env, StepResult, Workspace
 from focus.harness.agent import Execution
 from focus.preparation import prepare_samples
@@ -51,7 +51,7 @@ from tests.helpers import (
 )
 
 
-class CyclingGenerator(Policy[Any]):
+class CyclingGenerator(Policy):
     """Deterministic: cycles fixed completions, with per-token logprobs."""
 
     def __init__(self, completions: Sequence[str]) -> None:
@@ -109,7 +109,7 @@ class EveryTurnCompactor(ContextManager[CountState]):
 
 
 def _runner(
-    generator: Policy[Any] | None = None,
+    generator: Policy | None = None,
     **kwargs: Any,
 ) -> Agent[CountState, str]:
     """The folding toy runner every collector here drives.
@@ -120,9 +120,7 @@ def _runner(
     generator = generator or CyclingGenerator(["go", "stop-good", "go", "stop-bad"])
     return Agent(
         policy=Policy(
-            format=PolicyFormat(
-                "custom", ChatCodec(FakeChatTokenizer()), TextActionParser()
-            ),
+            format=PolicyFormat("custom", PlainDialect(ChatCodec(FakeChatTokenizer()))),
             complete=generator.agenerate_tokens,
             exact=generator.provides_exact_tokens,
             native=generator.provides_native_tool_calls,
@@ -292,9 +290,7 @@ def _unfolding_collector(**kwargs) -> Collector:
     the ones the strategy itself decided to keep."""
     runner: Agent[CountState, str] = Agent(
         policy=Policy(
-            format=PolicyFormat(
-                "custom", ChatCodec(FakeChatTokenizer()), TextActionParser()
-            ),
+            format=PolicyFormat("custom", PlainDialect(ChatCodec(FakeChatTokenizer()))),
             complete=(CyclingGenerator(["go"])).agenerate_tokens,
             exact=(CyclingGenerator(["go"])).provides_exact_tokens,
             native=(CyclingGenerator(["go"])).provides_native_tool_calls,
@@ -962,7 +958,7 @@ async def test_a_stalled_backend_costs_expansions_not_the_whole_prompt(caplog) -
     assert "failures=" in exported[0]
 
 
-class SlowGenerator(Policy[Any]):
+class SlowGenerator(Policy):
     """Answers, but not before the caller's deadline can arrive."""
 
     def __init__(self) -> None:

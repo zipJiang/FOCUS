@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from focus.execution.budget import ResourceBudget
 from focus.execution.pool import DEFAULT_OWNER, AdmissionPool, Owner
@@ -53,7 +53,7 @@ class ExecutionServices:
 
     async def generate(
         self,
-        policy: Policy[Any],
+        policy: Policy,
         prompt: PreparedPrompt,
         params: SamplingParams | None,
         *,

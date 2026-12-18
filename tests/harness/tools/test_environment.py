@@ -1,4 +1,4 @@
-"""ToolEnv: dispatch, single submission, and stateless feedback.
+"""ToolEnv: dispatch, endings on the env's own terminal tools, and feedback.
 
 Each branch of `step`/`finish` in isolation; `tools/test_submission.py` drives the same
 convention end-to-end through the Agent.
@@ -7,25 +7,21 @@ convention end-to-end through the Agent.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 
-from focus.generation import GenerateResult
-from focus.generation.parsing import HermesToolCallParser, ToolTurn
+from focus.generation.dialects import Issue, ToolCall, ToolTurn
 from focus.harness import (
     InMemoryWorkspace,
     RoundBudget,
     StorageTool,
+    Submission,
     SubmitFields,
+    SubmitTool,
     ToolEnv,
 )
-from tests.helpers import SubmitEnv, SubmitState, tool_call
-
-
-def _result(text: str) -> GenerateResult:
-    return GenerateResult(text=text)
-
+from tests.helpers import SubmitEnv, SubmitState, parse_turn, tool_call
 
 TOOL_CALL = tool_call("storage", operate="put", key="k", value="v")
 
@@ -34,25 +30,32 @@ def _submit(answer: str) -> str:
     return tool_call("submit", answer=answer)
 
 
-def _turn(*calls: str):
+def _turn(*calls: str) -> ToolTurn:
     """One Hermes assistant turn making ``calls``."""
-    return HermesToolCallParser().parse(_result("go</think>" + "\n".join(calls)))
+    return parse_turn("go</think>" + "\n".join(calls))
 
 
 @pytest.mark.asyncio
 async def test_env_dispatches_tool_calls_into_tool_messages() -> None:
     env = SubmitEnv([StorageTool()])
-    turn = HermesToolCallParser().parse(_result(f"go\n</think>\n\n{TOOL_CALL}"))
+    turn = parse_turn(f"go\n</think>\n\n{TOOL_CALL}")
     step = await env.step(SubmitState(), turn)
     assert not step.done
-    assert step.messages == ({"role": "tool", "content": "Successfully saved k."},)
+    # every in-band call carries an id, so its reply names the call it answers
+    assert step.messages == (
+        {
+            "role": "tool",
+            "content": "Successfully saved k.",
+            "tool_call_id": turn.tool_calls[0].call_id,
+        },
+    )
     assert step.next_state.calls == 1
 
 
 @pytest.mark.asyncio
 async def test_env_ends_the_episode_on_a_submit_call() -> None:
     env = SubmitEnv([StorageTool()])
-    turn = HermesToolCallParser().parse(_result(f"done\n</think>\n\n{_submit('42')}"))
+    turn = parse_turn(f"done\n</think>\n\n{_submit('42')}")
     step = await env.step(SubmitState(), turn)
     assert step.done
     assert step.reward == 1.0
@@ -60,23 +63,35 @@ async def test_env_ends_the_episode_on_a_submit_call() -> None:
 
 
 @pytest.mark.asyncio
-async def test_env_does_not_dispatch_a_submit_call() -> None:
-    # `submit` is intercepted by name, so it must never reach a tool -- a workspace left
-    # untouched here is what proves the interception happens before dispatch
+async def test_env_does_not_dispatch_a_terminal_call() -> None:
+    # a terminal tool ends the episode instead of running -- a workspace left untouched
+    # here is what proves the ending happens before dispatch
     ws = InMemoryWorkspace()
     env = SubmitEnv([StorageTool()])
-    turn = HermesToolCallParser().parse(_result(f"d</think>{_submit('x')}"))
-    step = await env.step(SubmitState(), turn, workspace=ws)
+    step = await env.step(
+        SubmitState(), parse_turn(f"d</think>{_submit('x')}"), workspace=ws
+    )
     assert step.messages == ()  # a terminal transition contributes no observation
     assert ws.paths() == ()
 
 
 @pytest.mark.asyncio
-async def test_env_nudges_a_turn_that_called_nothing() -> None:
-    # under this convention silence is not an answer, it is a turn that did nothing
+async def test_a_terminal_call_wins_and_its_siblings_are_not_run() -> None:
+    ws = InMemoryWorkspace()
     env = SubmitEnv([StorageTool()])
-    turn = HermesToolCallParser().parse(_result("done\n</think>\n\nfinal answer"))
-    step = await env.step(SubmitState(), turn)
+    turn = _turn(TOOL_CALL, _submit("42"))
+    step = await env.step(SubmitState(), turn, workspace=ws)
+    assert step.done
+    assert step.next_state.answer == "42"
+    assert ws.paths() == ()  # the storage sibling never ran
+
+
+@pytest.mark.asyncio
+async def test_env_nudges_a_turn_that_called_nothing() -> None:
+    # with a terminal tool registered, silence is not an answer but a turn that did
+    # nothing
+    env = SubmitEnv([StorageTool()])
+    step = await env.step(SubmitState(), parse_turn("done\n</think>\n\nfinal answer"))
     assert not step.done
     assert step.messages[0]["role"] == "tool"
     assert "submit" in step.messages[0]["content"]
@@ -88,30 +103,158 @@ async def test_a_malformed_submit_is_handed_back_rather_than_ending_the_episode(
     None
 ):
     env = SubmitEnv([StorageTool()])
-    empty = tool_call("submit")
-    turn = HermesToolCallParser().parse(_result(f"d</think>{empty}"))
-    step = await env.step(SubmitState(), turn)
+    step = await env.step(SubmitState(), parse_turn(f"d</think>{tool_call('submit')}"))
     assert not step.done  # ending on arguments nobody could read helps no one
     assert "answer" in step.messages[0]["content"]
 
 
 @pytest.mark.asyncio
-async def test_submit_none_restores_the_no_tool_call_convention() -> None:
-    class _Legacy(SubmitEnv):
-        def __init__(self, tools):
-            super().__init__(tools, submit=None)
-
-    env = _Legacy([StorageTool()])
-    turn = HermesToolCallParser().parse(_result("done\n</think>\n\nfinal answer"))
+async def test_every_sibling_of_a_malformed_terminal_call_gets_a_reply() -> None:
+    env = SubmitEnv([StorageTool()])
+    turn = _turn(TOOL_CALL, tool_call("submit"))
     step = await env.step(SubmitState(), turn)
+    assert not step.done
+    ids = [m["tool_call_id"] for m in step.messages]
+    assert ids == [call.call_id for call in turn.tool_calls]
+    storage, submit = step.messages
+    assert storage["content"].startswith("Not executed: submit took precedence")
+    assert submit["content"].startswith("error:")
+
+
+class _TextEnv(ToolEnv[SubmitState]):
+    """No terminal tool registered: the first reply without a call ends it."""
+
+    async def initial_state(self) -> SubmitState:
+        return SubmitState()
+
+
+@pytest.mark.asyncio
+async def test_an_env_with_no_terminal_tool_ends_on_a_text_reply() -> None:
+    env = _TextEnv([StorageTool()])
+    step = await env.step(SubmitState(), parse_turn("done\n</think>\n\nfinal answer"))
     assert step.done
     assert step.next_state.answer == "final answer"
     assert [s["function"]["name"] for s in env.schemas] == ["storage"]
+    assert env.terminal_tools == ()
 
 
-def test_env_exposes_tool_schemas_including_submit() -> None:
+@pytest.mark.asyncio
+async def test_an_env_with_no_terminal_tool_still_dispatches_calls() -> None:
+    env = _TextEnv([StorageTool()])
+    step = await env.step(
+        SubmitState(), _turn(TOOL_CALL), workspace=InMemoryWorkspace()
+    )
+    assert not step.done
+    assert step.messages[0]["content"] == "Successfully saved k."
+
+
+def test_env_exposes_tool_schemas_including_its_terminal_tool() -> None:
     env = SubmitEnv([StorageTool()])
     assert [s["function"]["name"] for s in env.schemas] == ["storage", "submit"]
+    assert [tool.name for tool in env.terminal_tools] == ["submit"]
+
+
+def test_tool_names_must_be_unique() -> None:
+    with pytest.raises(ValueError, match="duplicate"):
+        _TextEnv([SubmitTool(), SubmitTool()])
+
+
+# -- several terminal tools: the env chooses its endings ------------------------------
+
+
+class _Endings(ToolEnv[SubmitState]):
+    """``submit`` answers; ``give_up`` ends with no answer. Scored by which one."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            [
+                StorageTool(),
+                SubmitTool(),
+                SubmitTool(
+                    name="give_up",
+                    description="Stop without an answer.",
+                    parameters={"type": "object", "properties": {}},
+                    field="reason",
+                ),
+            ]
+        )
+
+    async def initial_state(self) -> SubmitState:
+        return SubmitState()
+
+    def reward(
+        self, state: SubmitState, turn: ToolTurn, submission: Submission
+    ) -> float:
+        assert submission.tool is not None
+        assert submission.call is not None
+        return 1.0 if submission.tool.name == "submit" else -1.0
+
+
+@pytest.mark.asyncio
+async def test_each_registered_terminal_tool_ends_the_episode_its_own_way() -> None:
+    env = _Endings()
+    answered = await env.step(SubmitState(), _turn(_submit("42")))
+    quit_ = await env.step(SubmitState(), _turn(tool_call("give_up")))
+    assert answered.done
+    assert quit_.done
+    assert (answered.reward, quit_.reward) == (1.0, -1.0)
+    assert answered.next_state.answer == "42"
+    assert quit_.next_state.answer is None  # give_up's `reason` field was not given
+
+
+@pytest.mark.asyncio
+async def test_the_nudge_names_every_terminal_tool() -> None:
+    step = await _Endings().step(SubmitState(), parse_turn("d</think>thinking aloud"))
+    assert not step.done
+    assert "submit or give_up" in step.messages[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_the_first_terminal_call_in_a_turn_takes_precedence() -> None:
+    env = _Endings()
+    turn = _turn(tool_call("give_up"), _submit("42"))
+    assert env.terminal_call(turn) == turn.tool_calls[0]
+    assert (await env.step(SubmitState(), turn)).reward == -1.0
+
+
+def test_a_submission_reads_its_answer_from_the_tools_field() -> None:
+    call = ToolCall("submit", {"answer": "42"}, "c0")
+    assert Submission({"answer": "42"}, call, SubmitTool()).answer == "42"
+    assert Submission({"x": 1}, call, SubmitTool(field="x")).answer == "1"
+    assert Submission({}, call, SubmitTool()).answer is None
+    assert Submission(text="prose").answer == "prose"
+
+
+# -- format issues as shaping ---------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_issue_penalty_shapes_reward_step_per_reported_issue() -> None:
+    env = SubmitEnv([StorageTool()], issue_penalty=0.5)
+    clean = await env.step(SubmitState(), _turn(_submit("42")))
+    # an undecodable call is one issue; a turn that made no readable call is nudged
+    sloppy = parse_turn("d</think><tool_call>not json</tool_call>")
+    assert sloppy.issues == (Issue.UNDECODABLE_CALL,)
+    shaped = await env.step(SubmitState(), sloppy)
+    assert clean.reward_step == 0.0
+    assert shaped.reward_step == -0.5
+    assert not shaped.done
+
+
+@pytest.mark.asyncio
+async def test_issue_penalty_applies_to_a_forced_ending_too() -> None:
+    env = SubmitEnv([StorageTool()], issue_penalty=0.25)
+    turn = replace(_turn(_submit("42")), issues=(Issue.TRUNCATED, Issue.LITERAL_MARKER))
+    step = await env.finish(SubmitState(), turn)
+    assert step.done
+    assert step.reward_step == -0.5
+
+
+@pytest.mark.asyncio
+async def test_no_issue_penalty_by_default() -> None:
+    env = SubmitEnv([StorageTool()])
+    turn = replace(_turn(_submit("42")), issues=(Issue.TRUNCATED,))
+    assert (await env.step(SubmitState(), turn)).reward_step == 0.0
 
 
 # -- finalization -----------------------------------------------------------
@@ -123,22 +266,25 @@ async def test_finish_reads_the_answer_out_of_an_undispatched_submit_call() -> N
     # `finish` runs no tools, and the visible text is empty -- so the answer must be
     # read from the call or the whole rollout scores blank
     env = SubmitEnv([StorageTool()])
-    turn = HermesToolCallParser().parse(_result(f"d</think>{_submit('42')}"))
-    step = await env.finish(SubmitState(), turn)
+    step = await env.finish(SubmitState(), parse_turn(f"d</think>{_submit('42')}"))
     assert step.done
     assert step.next_state.answer == "42"
 
 
 @pytest.mark.asyncio
-async def test_finish_falls_back_to_the_visible_text_when_nothing_was_submitted() -> (
-    None
-):
+async def test_finish_with_nothing_submitted_records_no_answer() -> None:
     env = SubmitEnv([StorageTool()])
-    turn = HermesToolCallParser().parse(_result("d</think>my best guess"))
-    step = await env.finish(SubmitState(), turn)
+    step = await env.finish(SubmitState(), parse_turn("d</think>my best guess"))
     assert step.done
     assert step.next_state.answer is None
     assert step.reward == 0
+
+
+@pytest.mark.asyncio
+async def test_finish_without_a_terminal_tool_takes_the_visible_text() -> None:
+    step = await _TextEnv([]).finish(SubmitState(), parse_turn("d</think>my guess"))
+    assert step.done
+    assert step.next_state.answer == "my guess"
 
 
 # -- the state contract: only what the configuration actually writes ------------------
@@ -173,7 +319,7 @@ async def test_dispatching_charges_the_round_budget_one_per_call() -> None:
     Two calls in one turn cost two: the budget is a tool-call budget, not a turn budget,
     and a model that batches its calls has done the same amount of looking.
     """
-    env = _BudgetEnv([StorageTool()])
+    env = _BudgetEnv([StorageTool(), SubmitTool()])
     turn = _turn(TOOL_CALL, TOOL_CALL)
 
     step = await env.step(await env.reset(), turn, workspace=InMemoryWorkspace())
@@ -199,17 +345,21 @@ async def test_a_state_without_the_budget_fields_is_left_alone() -> None:
 async def test_a_state_with_no_submit_fields_can_dispatch_and_receive_feedback() -> (
     None
 ):
-    """Submission and reminders require no bookkeeping on task state."""
-    env = _PlainEnv([StorageTool()])
+    """Endings and reminders require no bookkeeping on task state."""
+    env = _PlainEnv([StorageTool(), SubmitTool()])
     state = await env.reset()  # the check passes: nothing is in play
 
     ran = await env.step(state, _turn(TOOL_CALL), workspace=InMemoryWorkspace())
     assert ran.next_state is state  # not even copied
 
     # No-tool feedback leaves this plain state unchanged.
-    silent = await env.step(state, HermesToolCallParser().parse(_result("d</think>x")))
+    silent = await env.step(state, parse_turn("d</think>x"))
     assert not silent.done
     assert silent.next_state is state
+
+    ended = await env.step(state, _turn(_submit("x")))
+    assert ended.done
+    assert ended.next_state is state
 
 
 @pytest.mark.asyncio
@@ -259,4 +409,5 @@ async def test_only_the_mixins_opt_a_state_into_charging_and_answers() -> None:
     env = _NamedEnv([])
     state = await env.reset()
     assert env.on_tool_calls(state, ToolTurn(text="", tool_calls=())) is state
-    assert env.on_submit(state, ToolTurn(text=""), {"answer": "x"}) is state
+    submission = Submission({"answer": "x"}, tool=SubmitTool())
+    assert env.on_submit(state, ToolTurn(text=""), submission) is state

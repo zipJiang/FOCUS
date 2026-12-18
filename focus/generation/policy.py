@@ -5,30 +5,31 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from focus.codec import ChatCodec, HFTokenizer, Message
 from focus.generation._common import prepare_generation, run_async
+from focus.generation.dialects import Dialect, ParsedTurn
+from focus.generation.dialects.registry import dialect_for_model, make_dialect
 from focus.generation.types import GenerateResult, SamplingParams, TokenId
-
-if TYPE_CHECKING:
-    from focus.generation.parsing.base import ActionParser
 
 
 @dataclass(frozen=True)
-class PolicyFormat[A]:
-    """Explicit, immutable tokenizer/template/parser binding for one model artifact.
+class PolicyFormat:
+    """Explicit, immutable binding of one model artifact's tokenizer and dialect.
 
-    The codec renders messages as model tokens. The parser is the model's own way of
-    expressing actions -- its tool-call dialect, or plain text -- and the agent's
-    default parser; an agent adapts it to an environment that reads text, and
-    accepts an explicit parser of its own. Context managers choose which prompt to
-    prepare. Known model families resolve through :meth:`resolve`.
+    The codec renders messages as model tokens; the dialect reads what the model
+    generates back (see :mod:`focus.generation.dialects`). The dialect is built over
+    the codec, so the two cannot disagree about what a token id means. Known model
+    families resolve through :meth:`resolve`.
     """
 
     name: str
-    codec: ChatCodec
-    parser: ActionParser[A]
+    dialect: Dialect
+
+    @property
+    def codec(self) -> ChatCodec:
+        return self.dialect.codec
 
     def prepare(
         self,
@@ -42,26 +43,22 @@ class PolicyFormat[A]:
             self.codec.render(history, tools=schemas), self, history, schemas
         )
 
-    def record_reply(self, result: GenerateResult, messages: list[Message]) -> None:
-        """Append an assistant reply, preserving native tool-call fields."""
-        if result.native_tool_calls is None:
-            result.text = self.codec.decode(result.tokens, skip_special_tokens=True)
-        message: Message = {"role": "assistant", "content": result.text}
-        if result.native_tool_calls:
-            message["tool_calls"] = [
-                {
-                    "id": call.call_id,
-                    "type": "function",
-                    "function": {
-                        "name": call.name,
-                        "arguments": call.arguments,
-                    },
-                }
-                for call in result.native_tool_calls
-            ]
-        if result.native_output:
-            message["native_output"] = deepcopy(result.native_output)
-        messages.append(message)
+    def parse(
+        self,
+        result: GenerateResult,
+        *,
+        prefix: Sequence[int] = (),
+        tools: Sequence[dict[str, Any]] = (),
+    ) -> ParsedTurn:
+        """Read one generation; ``prefix`` is the prompt it continued and ``tools``
+        the schemas it was offered (see :meth:`Dialect.parse`)."""
+        return self.dialect.parse(result, prefix=prefix, tools=tools)
+
+    def reply(
+        self, parsed: ParsedTurn, result: GenerateResult | None = None
+    ) -> Message:
+        """The history message a parsed reply is recorded as."""
+        return self.dialect.reply_message(parsed, result)
 
     @classmethod
     def resolve(
@@ -70,41 +67,19 @@ class PolicyFormat[A]:
         *,
         tokenizer: HFTokenizer | None = None,
         profile: str | None = None,
-    ) -> PolicyFormat[Any]:
-        """The tokenizer, chat template, and parser for a known model family.
+    ) -> PolicyFormat:
+        """The tokenizer and dialect for a model.
 
-        ``profile`` names the parser: ``"qwen_xml"`` (Qwen3.5 tool calls),
-        ``"hermes"`` (Qwen2.5 tool calls), ``"native"`` (API tool calls),
-        ``"text"``, or ``"token_chunk"`` (exact segments). Without one, the model
-        name selects the tool dialect.
+        ``profile`` names a registered dialect (``"qwen_xml"``, ``"hermes"``,
+        ``"muse"``, ``"plain"``, ``"native"``, or one registered with
+        :func:`~focus.generation.dialects.register_dialect`). Without one, the model
+        name selects it by family.
         """
-        from focus.generation.continuation import TokenChunkParser
-        from focus.generation.parsing.base import TextActionParser
-        from focus.generation.parsing.hermes import HermesToolCallParser
-        from focus.generation.parsing.native import NativeToolCallParser
-        from focus.generation.parsing.qwen_xml import QwenXMLToolCallParser
-
-        if profile is None:
-            family = model.lower().split("/")[-1]
-            if family.startswith("qwen3.5-"):
-                profile = "qwen_xml"
-            elif family.startswith("qwen2.5-"):
-                profile = "hermes"
-            else:
-                raise ValueError(
-                    f"Unknown model format for {model!r}; supply a profile"
-                )
-        parsers: dict[str, ActionParser[Any]] = {
-            "qwen_xml": QwenXMLToolCallParser(),
-            "hermes": HermesToolCallParser(),
-            "native": NativeToolCallParser(),
-            "text": TextActionParser(),
-            "token_chunk": TokenChunkParser(),
-        }
-        if profile not in parsers:
-            raise ValueError(f"Unknown format profile {profile!r}")
+        name = profile or dialect_for_model(model)
+        if name is None:
+            raise ValueError(f"Unknown model format for {model!r}; supply a profile")
         if tokenizer is None:
-            if profile == "native":
+            if name == "native":
                 from focus.tiktoken_chat import TiktokenChatTokenizer
 
                 tokenizer = TiktokenChatTokenizer()
@@ -112,8 +87,7 @@ class PolicyFormat[A]:
                 from transformers import AutoTokenizer
 
                 tokenizer = cast(HFTokenizer, AutoTokenizer.from_pretrained(model))
-        assert tokenizer is not None
-        return cls(f"{model}:{profile}", ChatCodec(tokenizer), parsers[profile])
+        return cls(f"{model}:{name}", make_dialect(name, ChatCodec(tokenizer)))
 
 
 @dataclass(frozen=True)
@@ -121,7 +95,7 @@ class PreparedPrompt:
     """A branch-local prompt snapshot. Tokens are estimates for native policies."""
 
     tokens: tuple[TokenId, ...]
-    format: PolicyFormat[Any]
+    format: PolicyFormat
     _messages: tuple[Message, ...]
     _tools: tuple[dict[str, Any], ...]
     exact_continuation: bool = False
@@ -140,7 +114,7 @@ Completion = Callable[
 ]
 
 
-class Policy[A]:
+class Policy:
     """Own the model identity and every operation a rollout asks of that model.
 
     Backends implement ``agenerate_tokens`` or, for corporate APIs, ``agenerate``.
@@ -154,7 +128,7 @@ class Policy[A]:
     def __init__(
         self,
         *,
-        format: PolicyFormat[A],
+        format: PolicyFormat,
         model: str = "custom",
         served_model: str | None = None,
         default_params: SamplingParams | None = None,
@@ -164,7 +138,7 @@ class Policy[A]:
     ) -> None:
         if not model:
             raise ValueError("model is required")
-        if format.parser.requires_native_channel and not native:
+        if format.dialect.requires_native_channel and not native:
             raise ValueError("This format requires a structured tool-call channel")
         self._format = format
         self._model = model
@@ -175,7 +149,7 @@ class Policy[A]:
         self.provides_native_tool_calls = native
 
     @property
-    def format(self) -> PolicyFormat[A]:
+    def format(self) -> PolicyFormat:
         return self._format
 
     @property
@@ -188,7 +162,7 @@ class Policy[A]:
 
     @property
     def trainable(self) -> bool:
-        return self.provides_exact_tokens and self.format.parser.trainable
+        return self.provides_exact_tokens and self.format.dialect.trainable
 
     def prepare(
         self,
@@ -251,8 +225,14 @@ class Policy[A]:
     ) -> str:
         return self.format.codec.decode(tokens, skip_special_tokens=skip_special_tokens)
 
-    def parse(self, result: GenerateResult) -> A:
-        return self.format.parser.parse(result)
+    def parse(
+        self,
+        result: GenerateResult,
+        *,
+        prefix: Sequence[int] = (),
+        tools: Sequence[dict[str, Any]] = (),
+    ) -> ParsedTurn:
+        return self.format.parse(result, prefix=prefix, tools=tools)
 
     def is_exact(self, result: GenerateResult) -> bool:
         """Per-call provenance. Replay policies can mix inexact targets and live folds.
@@ -260,10 +240,7 @@ class Policy[A]:
         ``trainable`` is the conservative capability used before a search starts;
         this method records what actually happened on a particular call.
         """
-        return result.exact_generation and self.format.parser.trainable
-
-    def record_reply(self, result: GenerateResult, messages: list[Message]) -> None:
-        self.format.record_reply(result, messages)
+        return result.exact_generation and self.format.dialect.trainable
 
     def startup_check(self) -> None:
         """Optional readiness check."""

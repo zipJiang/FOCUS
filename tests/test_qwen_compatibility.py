@@ -13,7 +13,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from focus.codec import ChatCodec
 from focus.generation import GenerateResult, Policy, PolicyFormat
-from focus.generation.parsing import TextActionParser
+from focus.generation.dialects import PlainDialect, QwenXMLDialect
 from focus.harness import Agent, Env, StepResult, regions
 from tests.helpers import FakeChatTokenizer, ScriptedGenerator
 
@@ -76,7 +76,7 @@ async def test_qwen_matches_frozen_harness_contract(role, forced):
 
     runner = Agent(
         policy=Policy(
-            format=PolicyFormat("qwen-test", codec, TextActionParser()),
+            format=PolicyFormat("qwen-test", PlainDialect(codec)),
             complete=complete,
         ),
         env=Task(),
@@ -125,7 +125,6 @@ async def test_qwen_thinking_rewrites_preserve_original_training_tokens(
     """A rendered prompt may drop reasoning; recorded actions must remain exact."""
     from dataclasses import replace
 
-    from focus.generation.parsing.base import TextActionParser
     from focus.harness import regions
     from tests.helpers import ToyEnv
 
@@ -150,7 +149,7 @@ async def test_qwen_thinking_rewrites_preserve_original_training_tokens(
     generated = ["REASON_A\n</think>\n\nDRAFT_A", "REASON_B\n</think>\n\nDRAFT_B"]
     gen = ScriptedGenerator(generated, logprobs=-0.125)
     policy = Policy(
-        format=PolicyFormat("qwen-test", codec, TextActionParser()),
+        format=PolicyFormat("qwen-test", QwenXMLDialect(codec)),
         complete=gen.agenerate_tokens,
     )
     runner = Agent(
@@ -201,7 +200,6 @@ async def test_qwen_continuation_keeps_unfinished_thinking_and_exact_fork_prefix
         GenerateResult,
         SamplingParams,
         TokenChunk,
-        TokenChunkParser,
     )
     from focus.extend import EveryDecision
     from focus.harness import Env, StepResult, regions
@@ -229,7 +227,7 @@ async def test_qwen_continuation_keeps_unfinished_thinking_and_exact_fork_prefix
         )
 
     policy = Policy(
-        format=PolicyFormat("qwen-segments", codec, TokenChunkParser()),
+        format=PolicyFormat("qwen-segments", PlainDialect(codec)),
         complete=complete,
     )
     runner = Agent(

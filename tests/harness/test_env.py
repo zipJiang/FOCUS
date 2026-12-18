@@ -4,9 +4,12 @@ from dataclasses import dataclass, replace
 
 import pytest
 
+from focus.codec import ChatCodec
 from focus.generation import GenerateResult
-from focus.generation.parsing import ActionParser, TextActionParser
+from focus.generation.actions import ActionReader, TextReader
+from focus.generation.dialects import ParsedTurn, PlainDialect
 from focus.harness import Env, StepResult
+from tests.helpers import FakeChatTokenizer
 
 
 @dataclass(frozen=True)
@@ -74,18 +77,21 @@ async def test_two_steps_from_one_state_do_not_alias() -> None:
     assert b.next_state.log == ("b",)  # independent branches
 
 
-def test_text_action_parser_strips_completion() -> None:
-    parser = TextActionParser()
-    assert parser.parse(GenerateResult(text="  do x  ")) == "do x"
+def _parsed(text: str) -> ParsedTurn:
+    dialect = PlainDialect(ChatCodec(FakeChatTokenizer()))
+    return dialect.parse(GenerateResult(tokens=tuple(dialect.codec.encode(text))))
+
+
+def test_text_reader_strips_completion() -> None:
+    assert TextReader().read(_parsed("  do x  ")) == "do x"
 
 
 @pytest.mark.asyncio
 async def test_parse_then_apply_seam_without_a_model() -> None:
-    # The runner flow, minus generation: a fake result -> parse -> env.step.
-    parser: ActionParser[str] = TextActionParser()
+    # The runner flow, minus generation: a fake result -> parse -> read -> env.step.
+    reader: ActionReader[str] = TextReader()
     env = ToyEnv()
-    result = GenerateResult(text=" stop ")  # as if a model produced this
-    action = parser.parse(result)
+    action = reader.read(_parsed(" stop "))  # as if a model produced this
     step = await env.step(await env.reset(), action)
     assert action == "stop"
     assert step.done

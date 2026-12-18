@@ -108,14 +108,14 @@ def _request_error(
     return error
 
 
-class NativePolicy(Policy[Any]):
+class NativePolicy(Policy):
     """Corporate API policy. Native messages, estimated tokens, always eval-only."""
 
     def __init__(
         self,
         *,
         model: str,
-        format: PolicyFormat[Any] | None = None,
+        format: PolicyFormat | None = None,
         default_params: SamplingParams | None = None,
         api_key: str | None = None,
         base_url: str | None = None,
@@ -123,7 +123,7 @@ class NativePolicy(Policy[Any]):
         locked_sampling: bool = False,
     ) -> None:
         resolved = format or PolicyFormat.resolve(model, profile="native")
-        if not resolved.parser.requires_native_channel:
+        if not resolved.dialect.requires_native_channel:
             raise ValueError("Corporate API policies require a native format")
         super().__init__(
             model=model,

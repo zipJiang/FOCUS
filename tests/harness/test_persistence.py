@@ -9,7 +9,7 @@ import pytest
 
 from focus.context.base import AppendOnly
 from focus.execution.budget import ResourceBudget
-from focus.generation.parsing import HermesToolCallParser
+from focus.generation.dialects import HermesDialect
 from focus.harness import (
     CorruptCheckpoint,
     InMemoryWorkspace,
@@ -199,7 +199,7 @@ async def test_all_protocols_restore_complete_state_with_fresh_runner(
     def make_runner(output):
         return toy_runner(
             ScriptedGenerator([output], logprobs=-0.1),
-            parser=HermesToolCallParser(),
+            dialect=HermesDialect,
             context=protocol(),
             checkpointer=SQLiteCheckpointer(path),
         )

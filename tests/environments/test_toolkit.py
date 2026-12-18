@@ -20,7 +20,7 @@ from focus.environments.toolkit import (
     SourceFile,
     screen_code,
 )
-from focus.generation.parsing import ToolCall
+from focus.generation.dialects import ToolCall
 from focus.harness import (
     InMemoryWorkspace,
     NullWorkspace,
@@ -156,22 +156,23 @@ def test_the_manifest_names_every_file_once_in_the_task_s_own_word() -> None:
 
 
 def test_grep_reports_path_line_and_the_section_it_landed_in() -> None:
-    out = GrepTool(_corpus()).call({"pattern": "62 inches", "context": "0"})
+    out = GrepTool(_corpus()).call({"pattern": "62 inches", "context": 0})
     assert "policy/baggage.md:8:" in out
     assert "Baggage/Oversize" in out
 
 
-def test_grep_coerces_string_arguments() -> None:
-    # Qwen3.5's dialect has no types: every value arrives as text
+def test_grep_reports_a_mistyped_argument_instead_of_guessing() -> None:
+    # Arguments arrive typed whichever dialect wrote them (the dialect reads a text
+    # format by the schema), so a string where an integer is declared is a mistake.
     tool = GrepTool(_corpus())
-    assert "baggage.md" in tool.call({"pattern": "bag", "context": "1"})
-    with pytest.raises(ToolError):
-        tool.call({"pattern": "bag", "context": "lots"})
+    assert "baggage.md" in tool.call({"pattern": "bag", "context": 1})
+    with pytest.raises(ToolError, match="`context` must be an integer"):
+        tool.call({"pattern": "bag", "context": "1"})
 
 
 async def test_a_bad_regex_comes_back_as_text_not_an_exception() -> None:
     out = await dispatch(
-        {"grep": GrepTool(_corpus())}, ToolCall("grep", '{"pattern": "([unclosed"}')
+        {"grep": GrepTool(_corpus())}, ToolCall("grep", {"pattern": "([unclosed"})
     )
     assert out.startswith("error:")
     assert "regular expression" in out
@@ -210,9 +211,9 @@ def test_grep_restricts_to_a_path_prefix_and_says_when_none_matches() -> None:
 
 def test_grep_caps_hits_and_output_and_says_it_did() -> None:
     corpus = Corpus((SourceFile("many.txt", "bag\n" * 50),))
-    capped = GrepTool(corpus, max_hits=3).call({"pattern": "bag", "context": "0"})
+    capped = GrepTool(corpus, max_hits=3).call({"pattern": "bag", "context": 0})
     assert "47 more hits" in capped
-    truncated = GrepTool(corpus, max_chars=40).call({"pattern": "bag", "context": "0"})
+    truncated = GrepTool(corpus, max_chars=40).call({"pattern": "bag", "context": 0})
     assert "[output truncated]" in truncated
 
 
@@ -258,7 +259,7 @@ def test_read_accepts_the_section_written_into_the_path() -> None:
 
 
 def test_read_pages_from_an_offset_and_says_how_to_continue() -> None:
-    out = ReadTool(_corpus()).call({"path": "baggage.md", "offset": "4", "limit": "2"})
+    out = ReadTool(_corpus()).call({"path": "baggage.md", "offset": 4, "limit": 2})
     assert "lines 4-5 of 8" in out
     assert "4: ## Overweight" in out
     assert "6:" not in out

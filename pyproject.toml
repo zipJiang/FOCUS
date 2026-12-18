@@ -1,3 +1,7 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "focus"
 version = "0.1.0"
@@ -15,6 +19,26 @@ dependencies = [
 
 [project.optional-dependencies]
 tinker = ["tinker>=0.22.3"]
+# Services (focus/services/*/README.md). Clients ship in the core install where they
+# can; an extra adds what *running* the service needs.
+#
+# The Lean HTTP server (`python -m focus.services.lean serve`). Lean itself (elan),
+# the REPL binary and ripgrep are system tools; see focus/services/lean/README.md.
+lean = ["fastapi>=0.115", "uvicorn[standard]>=0.30"]
+# BrowseComp-Plus retrieval: the `retriever` package (client + HTTP server) with the
+# JVM-free BM25 backend that serves the Lucene-exported index. Pinned to a commit.
+browsecomp = [
+    "retriever[serve,lucene] @ git+https://github.com/zipJiang/browsecomp-plus-retriever.git@fee31bdf69826f19f71afbcb08e3a4f2d3e62963",
+]
+# The same, serving the Qwen3-Embedding indexes. torch is NOT declared: install the
+# wheel matching the node's CUDA first (see the retriever README).
+browsecomp-dense = [
+    "retriever[serve,dense,faiss] @ git+https://github.com/zipJiang/browsecomp-plus-retriever.git@fee31bdf69826f19f71afbcb08e3a4f2d3e62963",
+]
+services = ["focus[lean,browsecomp]"]
+# The critic server (`python -m focus.services.critic serve`): torch, Accelerate, and
+# the HTTP stack. Install torch for the node's CUDA first. The client is core.
+critic = ["accelerate>=1.10", "fastapi>=0.115", "uvicorn[standard]>=0.30"]
 
 [dependency-groups]
 dev = [
@@ -33,12 +57,12 @@ testpaths = ["tests"]
 # on a machine where no wall-clock assertion is welcome at all.
 markers = ["perf: guards a complexity class by timing it; loose bound, deselectable"]
 
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
-
 [tool.hatch.build.targets.wheel]
 packages = ["focus"]
+
+# The browsecomp extras pin the retriever by git commit (it is not on PyPI).
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.ruff]
 line-length = 88
@@ -148,5 +172,9 @@ module = [
     "tokenizers.*",
     "httpx.*",
     "cloudpickle.*",
+    "retriever.*",
+    "uvicorn.*",
+    "accelerate.*",
+    "ray.*",
 ]
 ignore_missing_imports = true

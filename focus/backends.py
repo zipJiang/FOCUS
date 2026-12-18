@@ -1,8 +1,9 @@
-"""Model backends, formats, and parsers.
+"""Model backends, formats, and dialects.
 
 A policy backend serves the actor; :class:`PolicyFormat` binds its tokenizer and chat
-template to an action parser. Backends resolve the format from the model name unless
-one is given. :class:`VLLMCritic` serves a value model.
+template to the model's :class:`~focus.generation.dialects.Dialect`. Backends resolve
+the format from the model name unless one is given. :class:`VLLMCritic` serves a value
+model.
 """
 
 from focus.codec import ChatCodec, Message, TextCodec
@@ -19,16 +20,18 @@ from focus.generation import (
     SlimePolicy,
     TinkerPolicy,
     TokenChunk,
-    TokenChunkParser,
     TokenId,
     VLLMPolicy,
 )
-from focus.generation.parsing import (
-    HermesToolCallParser,
-    NativeToolCallParser,
-    QwenXMLToolCallParser,
-    TextActionParser,
+from focus.generation.dialects import (
+    Dialect,
+    HermesDialect,
+    MuseDialect,
+    NativeDialect,
+    PlainDialect,
+    QwenXMLDialect,
     ToolTurn,
+    register_dialect,
 )
 from focus.tiktoken_chat import TiktokenChatTokenizer
 
@@ -42,16 +45,18 @@ __all__ = [
     "OpenAIChatPolicy",
     "OpenAIResponsesPolicy",
     "VLLMCritic",
-    # Formats and parsing
+    # Formats and dialects
     "PolicyFormat",
     "ChatCodec",
     "TextCodec",
     "TiktokenChatTokenizer",
-    "HermesToolCallParser",
-    "QwenXMLToolCallParser",
-    "NativeToolCallParser",
-    "TextActionParser",
-    "TokenChunkParser",
+    "Dialect",
+    "HermesDialect",
+    "QwenXMLDialect",
+    "MuseDialect",
+    "PlainDialect",
+    "NativeDialect",
+    "register_dialect",
     # Generation records
     "SamplingParams",
     "GenerateResult",

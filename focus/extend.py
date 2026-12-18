@@ -19,7 +19,15 @@ from focus.context import (
     Trigger,
 )
 from focus.estimation import Advantage, Edge, Estimator
-from focus.generation.parsing.base import ActionKind
+from focus.generation.actions import ActionKind, ActionReader
+from focus.generation.dialects import (
+    Dialect,
+    Issue,
+    ParsedTurn,
+    Span,
+    TurnBuilder,
+    register_dialect,
+)
 from focus.harness.agent import DEFAULT_FINISH_PROMPT
 from focus.harness.packing import PackedSequence
 from focus.harness.persistence import (
@@ -30,7 +38,7 @@ from focus.harness.persistence import (
 from focus.harness.rollout import RolloutState
 from focus.harness.tools import BaseTool, FunctionTool, Tool
 from focus.harness.tools.budget import RoundBudget
-from focus.harness.tools.submission import SUBMIT, SubmitFields, SubmitTool
+from focus.harness.tools.submission import Submission, SubmitFields, SubmitTool
 from focus.harness.turn import Turn
 from focus.harness.workspace import (
     InMemoryWorkspace,
@@ -51,8 +59,15 @@ __all__ = [
     "TreeValues",
     "NodeValues",
     "tree_values",
-    # Context management and actions
+    # Dialects, context management, and actions
+    "Dialect",
+    "TurnBuilder",
+    "register_dialect",
+    "ParsedTurn",
+    "Span",
+    "Issue",
     "ActionKind",
+    "ActionReader",
     "ContextManager",
     "ContextTools",
     "ContextError",
@@ -68,7 +83,7 @@ __all__ = [
     "FunctionTool",
     "Tool",
     "SubmitTool",
-    "SUBMIT",
+    "Submission",
     "SubmitFields",
     "RoundBudget",
     "Workspace",

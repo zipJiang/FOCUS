@@ -3,9 +3,10 @@ import pytest
 from focus.context import Summarize
 from focus.context.base import IncompleteCompactionError
 from focus.context.compaction._summary import parse_summary
+from focus.generation.dialects import Issue
 from focus.harness import NullWorkspace
 from tests.harness.test_compaction import _compaction
-from tests.helpers import ScriptedGenerator
+from tests.helpers import ScriptedGenerator, parse_turn
 
 NOTES = (
     "## State\nSearching.\n## Evidence\nDoc 7: Alice.\n"
@@ -23,19 +24,32 @@ def test_closed_summary(text):
     assert parsed.notes.lower() == NOTES.lower()
 
 
-def test_recover_only_visible_populated_notes():
+def test_recover_only_populated_notes():
     assert parse_summary(NOTES).recovered
     assert parse_summary("<summary>" + NOTES).recovered
-    assert parse_summary("<think>secret</think>" + VALID).notes == NOTES
-    assert parse_summary("reasoning</think>" + VALID, prefix="<think>").notes == NOTES
-    assert parse_summary(VALID + "<think>truncated", at_cap=True).notes == NOTES
+
+
+def test_the_summary_is_read_from_the_dialects_visible_text():
+    # Reasoning never reaches parse_summary: the dialect hands over visible text only,
+    # so notes quoted while thinking cannot be promoted.
+    thought = parse_turn("<think>" + VALID + "</think>")
+    assert thought.text == ""
+    assert parse_summary(parse_turn("<think>secret</think>" + VALID).text).notes == (
+        NOTES
+    )
+    visible = parse_turn("reasoning</think>" + VALID, prefix="<think>").text
+    assert parse_summary(visible).notes == NOTES
+
+
+def test_reasoning_left_open_by_the_prompt_is_unclosed_not_an_answer():
+    turn = parse_turn(VALID, prefix="<think>")
+    assert Issue.UNCLOSED_REASONING in turn.issues
+    assert turn.text == ""
 
 
 @pytest.mark.parametrize(
     "text",
     [
-        "<think>" + VALID,
-        "<think>" + VALID + "</think>",
         VALID + VALID,
         "<summary>partial</summary>",
         VALID.replace("Submit.", ""),
@@ -47,11 +61,9 @@ def test_reject_ambiguous_or_incomplete_notes(text):
         parse_summary(text)
 
 
-def test_reject_missing_close_at_cap_and_open_prefix_reasoning():
+def test_reject_missing_close_at_cap():
     with pytest.raises(ValueError, match="truncated"):
         parse_summary("<summary>" + NOTES, at_cap=True)
-    with pytest.raises(ValueError, match="unclosed"):
-        parse_summary(VALID, prefix="<think>")
 
 
 async def test_retry_keeps_original_context_and_exact_failed_generations():
@@ -66,7 +78,8 @@ async def test_retry_keeps_original_context_and_exact_failed_generations():
     assert len(result.turns) == 2
     failed, good = result.turns
     assert failed.compaction_penalty == -0.01
-    assert failed.compaction_issue
+    assert failed.compaction_issue == "unclosed_reasoning"
+    assert Issue.UNCLOSED_REASONING in failed.issues
     assert good.compaction_penalty == 0
     assert failed.tokens == tuple(map(ord, "<think>unfinished"))
     assert all(t.exact for t in result.turns)

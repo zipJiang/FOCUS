@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+from focus.generation.dialects.arguments import declared_types
 
 if TYPE_CHECKING:
     from focus.harness.workspace.base import Workspace
@@ -59,7 +61,7 @@ class BaseTool(ABC):
     """Author a tool by subclassing: set name/description/parameters, define ``call``.
 
     Mirrors ``qwen_agent.tools.base.BaseTool``: :attr:`function` self-describes, and
-    :meth:`verify_args` parses the model's JSON args and checks required keys.
+    :meth:`verify_args` checks the model's arguments against the declared schema.
     """
 
     name: str = ""
@@ -82,14 +84,18 @@ class BaseTool(ABC):
         """
         return None
 
-    def verify_args(self, params: str | dict[str, Any]) -> dict[str, Any]:
-        """Parse ``params``, check required keys, and coerce to the declared types."""
-        data = params if isinstance(params, dict) else _loads(params)
+    def verify_args(self, params: str | Mapping[str, Any]) -> dict[str, Any]:
+        """Check ``params`` against :attr:`parameters`: required keys, declared types.
+
+        ``params`` is the call's arguments (JSON text is accepted too, as qwen-agent
+        passes it). Returns a fresh dict the tool may change.
+        """
+        data = dict(params) if isinstance(params, Mapping) else _loads(params)
         required = self.parameters.get("required", [])
-        missing = [k for k in required if k not in data]
+        missing = [k for k in required if data.get(k) is None]  # null is omitted
         if missing:
             raise ToolError(f"missing required argument(s): {', '.join(missing)}")
-        return _coerce(data, self.parameters.get("properties", {}))
+        return _checked(data, self.parameters.get("properties", {}))
 
     @abstractmethod
     def call(
@@ -107,43 +113,42 @@ def _loads(params: str) -> dict[str, Any]:
     return data
 
 
-#: How to read a value declared as a non-string JSON type. ``bool`` first: a model that
-#: writes ``"false"`` means false, which ``bool(str)`` would read as true.
-_COERCE: dict[str, Callable[[Any], Any]] = {
-    "integer": lambda v: bool(v) if isinstance(v, bool) else int(str(v).strip()),
-    "number": lambda v: float(v) if isinstance(v, bool) else float(str(v).strip()),
-    "boolean": lambda v: (
-        v
-        if isinstance(v, bool)
-        else {"true": True, "false": False}[str(v).strip().lower()]
+#: Whether a value is of a JSON Schema type. ``bool`` is excluded from the numbers
+#: (Python's ``True == 1``); an integral float is an integer, as JSON Schema says.
+_IS: dict[str, Callable[[Any], bool]] = {
+    "string": lambda v: isinstance(v, str),
+    "integer": lambda v: (
+        (isinstance(v, int) and not isinstance(v, bool))
+        or (isinstance(v, float) and v.is_integer())
     ),
+    "number": lambda v: isinstance(v, int | float) and not isinstance(v, bool),
+    "boolean": lambda v: isinstance(v, bool),
+    "array": lambda v: isinstance(v, list | tuple),
+    "object": lambda v: isinstance(v, dict),
+    "null": lambda v: v is None,
 }
 
 
-def _coerce(data: dict[str, Any], properties: dict[str, Any]) -> dict[str, Any]:
-    """Read each argument as the schema says it is typed, or raise :class:`ToolError`.
+def _checked(data: dict[str, Any], properties: dict[str, Any]) -> dict[str, Any]:
+    """``data`` if every value has its declared type, else :class:`ToolError`.
 
-    A tool declares ``{"type": "integer"}`` and should be able to trust it. It cannot,
-    because whether the value arrives typed depends on the *model's dialect*, not the
-    tool: Hermes sends a JSON object (so ``3`` stays an int), while Qwen3.5's XML
-    template has nowhere to put a type and sends ``"3"`` for everything. Coercing here,
-    against the schema the tool already declared, is the one place that knows both --
-    otherwise every tool author writes the same try/except and invents their own error
-    message for it.
+    Nothing is converted: arguments arrive as JSON values whichever format the model
+    wrote (the dialect read them -- see ``ToolCall.arguments``), so a wrong type is
+    the model's mistake, reported for it to fix. ``None`` passes, as an omitted value
+    (:meth:`BaseTool.verify_args` rejects it for a required key); an integral float
+    becomes an ``int``.
     """
     out = dict(data)
     for key, value in data.items():
-        coerce = _COERCE.get(properties.get(key, {}).get("type", "string"))
-        if coerce is None or value is None or value == "":
+        kinds = declared_types(properties.get(key))
+        if value is None or not kinds:
             continue
-        try:
-            out[key] = coerce(value)
-        except (TypeError, ValueError, KeyError):
-            declared = properties[key]["type"]
-            raise ToolError(
-                f"`{key}` must be {'an' if declared[0] in 'ai' else 'a'} "
-                + f"{declared}, got {value!r}"
-            ) from None
+        if not any(_IS.get(kind, lambda _: True)(value) for kind in kinds):
+            names = " or ".join(sorted(kinds))
+            article = "an" if names[0] in "aeiou" else "a"
+            raise ToolError(f"`{key}` must be {article} {names}, got {value!r}")
+        if isinstance(value, float) and kinds == {"integer"}:
+            out[key] = int(value)
     return out
 
 

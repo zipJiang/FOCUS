@@ -9,7 +9,7 @@ import pytest
 
 from focus.codec import ChatCodec, Message
 from focus.generation import PolicyFormat
-from focus.generation.parsing.base import TextActionParser
+from focus.generation.dialects import PlainDialect
 from focus.generation.policy import Policy
 from focus.harness import Turn, regions
 from focus.harness.agent import Agent
@@ -273,7 +273,7 @@ async def test_a_template_that_strips_think_splits_the_run_into_exact_packs() ->
     runner: Agent[Any, str] = Agent(
         policy=Policy(
             format=PolicyFormat(
-                "custom", ChatCodec(RewritingTokenizer()), TextActionParser()
+                "custom", PlainDialect(ChatCodec(RewritingTokenizer()))
             ),
             complete=(ScriptedGenerator([first, second])).agenerate_tokens,
             exact=(ScriptedGenerator([first, second])).provides_exact_tokens,
@@ -311,3 +311,55 @@ def test_the_fake_template_chains_turns_the_way_a_real_one_does() -> None:
     messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "q"}]
     assert codec.render(messages)[-1] == ord("a")
     assert codec.render(messages, add_generation_prompt=False)[-1] != ord("a")
+
+
+# -- spans and issues: what the dialect read each generated token as -----------------
+
+
+def _spanned() -> tuple[Turn[None], ...]:
+    from focus.generation.dialects import Issue, Span
+
+    return (
+        Turn(
+            prefix=(1, 2),
+            tokens=(3, 4, 5, 6),
+            spans=(
+                Span("reasoning", 0, 2),
+                Span("markup", 2, 3),
+                Span("call", 3, 4),
+            ),
+            issues=(Issue.TRUNCATED,),
+        ),
+        Turn(prefix=(1, 2, 3, 4, 5, 6, 7), tokens=(8,)),  # no spans: all trainable
+    )
+
+
+def test_regions_trains_on_every_generated_token_without_a_mask() -> None:
+    (packed,) = regions(_spanned())
+    assert packed.trainable == (False, False, True, True, True, True, False, True)
+
+
+def test_a_span_mask_narrows_training_within_a_generation() -> None:
+    from focus.harness.packing import train_on
+
+    (packed,) = regions(_spanned(), mask=train_on("text", "call"))
+    # reasoning and markup stay as context; the call and the unspanned turn train
+    assert packed.trainable == (False, False, False, False, False, True, False, True)
+    assert packed.tokens == (1, 2, 3, 4, 5, 6, 7, 8)
+
+
+def test_a_mask_never_makes_a_non_actor_turn_trainable() -> None:
+    from dataclasses import replace
+
+    from focus.harness.packing import train_on
+
+    turns = tuple(replace(t, actor=False) for t in _spanned())
+    (packed,) = regions(turns, mask=train_on("reasoning", "text", "call", "markup"))
+    assert not any(packed.trainable)
+
+
+def test_packs_report_the_issues_of_their_turns() -> None:
+    from focus.generation.dialects import Issue
+
+    (packed,) = regions(_spanned())
+    assert packed.issues == ((0, Issue.TRUNCATED),)

@@ -15,7 +15,7 @@ from focus.context import (
     IncompleteCompactionError,
 )
 from focus.generation import SamplingParams
-from focus.generation.parsing import HermesToolCallParser
+from focus.generation.dialects import HermesDialect
 from focus.harness import InMemoryWorkspace, StepResult, StorageTool, Turn
 from tests.helpers import (
     ScriptedGenerator,
@@ -57,7 +57,7 @@ async def test_final_turn_tools_and_role_are_the_task_s() -> None:
     runner = toy_runner(
         gen,
         env=SubmitOnlyAtTheEnd([StorageTool()]),
-        parser=HermesToolCallParser(),
+        dialect=HermesDialect,
         max_steps=1,
         finish_prompt={"role": "user", "content": "Answer now."},
     )

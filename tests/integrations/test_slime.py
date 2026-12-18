@@ -1,13 +1,16 @@
-"""The Slime integration: hooks Slime calls, built from the user's collector factory.
+"""The Slime integration: a FOCUS rollout step and the hooks that keep its advantages.
 
-Slime itself is not installed here; its two modules the hooks import are stand-ins
-with the shape Slime's customization interfaces define.
+Slime itself is not installed here; the modules the integration imports are stand-ins
+with the shape Slime's interfaces define. ``test_slime_exactness.py`` runs the same
+hooks through Slime's real loss and step scheduler when a checkout is available.
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -15,18 +18,27 @@ from typing import Any
 import pytest
 
 from focus import Agent, Collector, Fifo, Phase, Search
-from focus.backends import HermesToolCallParser
-from focus.execution import ExecutionServices
-from focus.extend import InMemoryWorkspace, PackedSequence, StorageTool
+from focus.backends import HermesDialect
+from focus.extend import PackedSequence
 from focus.integrations import Problem
-from focus.integrations import slime as slime_integration
 from focus.integrations.slime import (
-    _policy_for,
-    _problem_of,
+    advantages,
+    check_rollout_args,
+    check_train_args,
     make_evaluate,
-    make_generate,
+    make_rollout,
     preserve_advantages,
+    required_flags,
+    sum_policy_tokens,
     to_sample,
+)
+from focus.integrations.slime import rollout as rollout_module
+from focus.integrations.slime import samples as samples_module
+from focus.integrations.slime.__main__ import main as flags_main
+from focus.integrations.slime._contract import (
+    ADVANTAGE_FUNCTION,
+    PG_LOSS_REDUCER,
+    REWARD_POST_PROCESS,
 )
 from focus.preparation.records import ActorSample, Batch, CriticSample
 from tests.helpers import (
@@ -41,7 +53,7 @@ from tests.helpers import (
 
 @dataclass
 class Sample:
-    """Slime's ``Sample``, reduced to the fields the hooks read and write."""
+    """Slime's ``Sample``, reduced to the fields the integration reads and writes."""
 
     index: int | None = 9
     prompt: str = "solve it"
@@ -54,34 +66,87 @@ class Sample:
         TRUNCATED = "truncated"
 
 
-@pytest.fixture
-def slime_modules(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
-    """Install the Slime modules the hooks import; return posted generation requests."""
-    posted: list[Any] = []
+@dataclass
+class RolloutFnTrainOutput:
+    samples: list[list[Any]]
+    metrics: dict[str, Any] | None = None
 
-    async def post(url: str, payload: dict[str, Any]) -> dict[str, Any]:
-        posted.append((url, payload))
-        raise AssertionError("tests that generate replace _policy_for")
 
-    monkeypatch.setitem(sys.modules, "slime", SimpleNamespace())
-    monkeypatch.setitem(sys.modules, "slime.utils", SimpleNamespace())
-    monkeypatch.setitem(
-        sys.modules, "slime.utils.http_utils", SimpleNamespace(post=post)
-    )
-    monkeypatch.setitem(
-        sys.modules, "slime.utils.types", SimpleNamespace(Sample=Sample)
-    )
-    return posted
+def slime_args(**overrides: Any) -> SimpleNamespace:
+    """Slime args configured as FOCUS requires, with ``overrides`` applied."""
+    values: dict[str, Any] = {
+        # training side
+        "advantage_estimator": "grpo",
+        "normalize_advantages": False,
+        "use_opd": False,
+        "kl_coef": 0.0,
+        "use_kl_loss": False,
+        "entropy_coef": 0.0,
+        "use_tis": False,
+        "get_mismatch_metrics": False,
+        "custom_tis_function_path": None,
+        "use_opsm": False,
+        "eps_clip_c": None,
+        "calculate_per_token_loss": False,
+        "context_parallel_size": 1,
+        "loss_type": "policy_loss",
+        "custom_pg_loss_reducer_function_path": PG_LOSS_REDUCER,
+        "custom_advantage_function_path": ADVANTAGE_FUNCTION,
+        "rollout_data_postprocess_path": None,
+        "megatron_config_path": None,
+        # rollout side
+        "n_samples_per_prompt": 1,
+        "rollout_global_dataset": True,
+        "use_dynamic_batch_size": True,
+        "rollout_batch_size": 3,
+        "global_batch_size": 3,
+        "custom_reward_post_process_path": REWARD_POST_PROCESS,
+        "custom_convert_samples_to_train_data_path": None,
+        "reward_key": None,
+        "partial_rollout": False,
+        "dynamic_sampling_filter_path": None,
+        "over_sampling_batch_size": None,
+        # actor parallelism: one data-parallel rank unless overridden
+        "actor_num_nodes": 1,
+        "actor_num_gpus_per_node": 1,
+        "tensor_model_parallel_size": 1,
+        "pipeline_model_parallel_size": 1,
+        "virtual_pipeline_model_parallel_size": None,
+        # serving
+        "hf_checkpoint": "org/model",
+        "sglang_router_ip": "router",
+        "sglang_router_port": 9000,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+class Prompts:
+    """Slime's data source: hands out fresh prompts, one group of one at a time."""
+
+    def __init__(self) -> None:
+        self.drawn: list[int] = []
+
+    def get_samples(self, n: int) -> list[list[Sample]]:
+        groups = []
+        for _ in range(n):
+            k = len(self.drawn)
+            self.drawn.append(k)
+            groups.append([Sample(index=k, prompt=f"p{k}", label=str(k))])
+        return groups
 
 
 def _scripted(*replies: str) -> Any:
-    """The policy a generate call gets: scripted Hermes tool calls."""
     gen = ScriptedGenerator(list(replies), logprobs=-0.1)
-    return toy_policy(gen, parser=HermesToolCallParser())
+    return toy_policy(gen, dialect=HermesDialect)
 
 
-def _collector(policy: Any, *, tools: list[Any] | None = None, **kwargs: Any) -> Any:
-    agent = Agent(policy=policy, env=SubmitEnv(tools or []), system_prompt="sys")
+def _submit() -> str:
+    return "r</think>" + tool_call("submit", answer="42")
+
+
+def _collector(policy: Any, **kwargs: Any) -> Collector:
+    agent = Agent(policy=policy, env=SubmitEnv([]), system_prompt="sys")
     return Collector(
         agent,
         critic=DemoValue(),
@@ -90,170 +155,374 @@ def _collector(policy: Any, *, tools: list[Any] | None = None, **kwargs: Any) ->
     )
 
 
-def _submit() -> str:
-    return "r</think>" + tool_call("submit", answer="42")
-
-
-async def test_generate_turns_one_prompt_into_slime_samples(
-    slime_modules: list[Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    policy = _scripted(*[_submit()] * 4)
-    monkeypatch.setattr(slime_integration, "_policy_for", lambda args, **_: policy)
-    problems: list[Problem] = []
-    critic: list[Any] = []
-
-    def collector_for(given: Any, problem: Problem) -> Any:
-        assert given is policy
-        problems.append(problem)
-        return _collector(given)
-
-    generate = make_generate(collector_for, critic_sink=critic.extend)
-    samples = await generate(SimpleNamespace(), Sample(metadata={"task": "t"}))
-
-    assert problems == [Problem("solve it", "42", 9, {"task": "t"})]
-    assert samples
-    assert {s.rollout_id for s in samples} == {9}
-    assert all(s.metadata["focus"]["lane"] == "actor" for s in samples)
-    assert all(s.metadata["task"] == "t" for s in samples)
-    assert critic
-    assert all(r["metadata"]["lane"] == "critic" for r in critic)
-
-
-async def test_concurrent_prompts_each_get_their_own_collector(
-    slime_modules: list[Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Each sample's problem reaches its own collector, so reference answers never
-    cross between concurrent prompts."""
-    monkeypatch.setattr(
-        slime_integration, "_policy_for", lambda args, **_: _scripted(*[_submit()] * 4)
-    )
-    labels: list[str] = []
-    first_ready, release = asyncio.Event(), asyncio.Event()
-
-    def collector_for(policy: Any, problem: Problem) -> Any:
-        labels.append(problem.label)
-        return _collector(policy)
-
-    search = Collector.search
-
-    async def paused(self: Collector, prompt: Any, *, workspace: Any = None) -> Any:
-        tree = await search(self, prompt, workspace=workspace)
-        if prompt == "first":
-            first_ready.set()
-            await release.wait()
-        return tree
-
-    monkeypatch.setattr(Collector, "search", paused)
-    generate = make_generate(collector_for)
-    async with asyncio.TaskGroup() as tasks:
-        first = tasks.create_task(
-            generate(None, Sample(index=1, prompt="first", label="a"))
-        )
-        await asyncio.wait_for(first_ready.wait(), timeout=5)
-        try:
-            second = await generate(None, Sample(index=2, prompt="second", label="b"))
-        finally:
-            release.set()
-
-    assert labels == ["a", "b"]
-    assert {s.rollout_id for s in first.result()} == {1}
-    assert {s.rollout_id for s in second} == {2}
-
-
-async def test_workspace_for_gives_each_prompt_its_own_store(
-    slime_modules: list[Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    put = "r</think>" + tool_call("storage", operate="put", key="k", value="v")
-    monkeypatch.setattr(
-        slime_integration, "_policy_for", lambda args, **_: _scripted(put, _submit())
-    )
-    seen: list[Problem] = []
-
-    def workspace_for(problem: Problem) -> InMemoryWorkspace:
-        seen.append(problem)
-        return InMemoryWorkspace()
-
-    generate = make_generate(
-        lambda policy, problem: _collector(policy, tools=[StorageTool()]),
-        workspace_for=workspace_for,
-    )
-    samples = await generate(None, Sample())
-
-    assert [problem.prompt for problem in seen] == ["solve it"]
-    tokenizer = FakeChatTokenizer()
-    transcripts = "".join(tokenizer.decode(s.tokens) for s in samples)
-    assert "Successfully saved k." in transcripts
-
-
-def _batch(*, failures: float = 0.0) -> Batch:
+def _batch(weight: float = 2.0, failures: float = 0.0) -> Batch:
     span = PackedSequence(tokens=(0, 1), trainable=(False, True), logprobs=(0.0, -0.1))
     return Batch(
         actor=(
-            ActorSample(node_id=1, spans=(span,), group_id=0, estimator="x", weight=2),
+            ActorSample(
+                node_id=1, spans=(span,), group_id=0, estimator="x", weight=weight
+            ),
         ),
         critic=(CriticSample(node_id=1, context="checkpoint", target=1.0),),
         stats={"failures": failures},
     )
 
 
-async def test_partial_collections_and_filters_are_explicit(
-    slime_modules: list[Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(slime_integration, "_policy_for", lambda args, **_: _scripted())
-    failures = 1.0
+@dataclass
+class Stub:
+    """What the ``stub`` fixture installed: Slime's stand-ins and a scripted policy."""
 
-    async def collect(self: Collector, prompt: Any, *, workspace: Any = None) -> Batch:
-        return _batch(failures=failures)
+    monkeypatch: pytest.MonkeyPatch
+    policy: Any
+    role_overrides: dict[str, Any] = field(default_factory=dict)
 
-    monkeypatch.setattr(Collector, "collect", collect)
+    def collect(self, batch_for: Callable[[str], Batch]) -> None:
+        """Replace every collection with ``batch_for(prompt)``."""
 
-    def collector_for(policy: Any, problem: Problem) -> Any:
-        return _collector(policy)
+        async def collect(
+            self: Collector, prompt: Any, *, workspace: Any = None
+        ) -> Batch:
+            return batch_for(prompt)
 
-    with pytest.raises(RuntimeError, match="collection failed"):
-        await make_generate(collector_for)(None, Sample())
-    kept = await make_generate(collector_for, allow_partial=True)(None, Sample())
-    assert len(kept) == 1
+        self.monkeypatch.setattr(Collector, "collect", collect)
 
-    failures = 0.0
-    critic: list[Any] = []
-    filtered = make_generate(
-        collector_for, critic_sink=critic.extend, min_abs_advantage=100.0
+
+@pytest.fixture
+def stub(monkeypatch: pytest.MonkeyPatch) -> Stub:
+    """Install Slime's modules as stand-ins and serve a scripted policy."""
+    state = Stub(monkeypatch, _scripted(*[_submit()] * 200))
+
+    async def post(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+        raise AssertionError("tests serve a scripted policy")
+
+    def role_args(args: Any, path: str, role: str) -> Any:
+        assert role == "actor"
+        return SimpleNamespace(**{**vars(copy.deepcopy(args)), **state.role_overrides})
+
+    modules = {
+        "slime": SimpleNamespace(),
+        "slime.utils": SimpleNamespace(),
+        "slime.utils.http_utils": SimpleNamespace(post=post),
+        "slime.utils.async_utils": SimpleNamespace(run=asyncio.run),
+        "slime.utils.arguments": SimpleNamespace(parse_megatron_role_args=role_args),
+        "slime.rollout": SimpleNamespace(),
+        "slime.rollout.base_types": SimpleNamespace(
+            RolloutFnTrainOutput=RolloutFnTrainOutput
+        ),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(rollout_module, "policy_for", lambda args, **_: state.policy)
+    return state
+
+
+def _simple(policy: Any, problem: Problem) -> Collector:
+    return _collector(policy)
+
+
+# -- the rollout step ------------------------------------------------------------------
+
+
+def test_a_rollout_step_returns_one_group_per_tree(stub: Stub) -> None:
+    problems: list[Problem] = []
+    critic: list[list[Any]] = []
+
+    def collector_for(given: Any, problem: Problem) -> Collector:
+        assert given is stub.policy
+        problems.append(problem)
+        return _collector(given)
+
+    output = make_rollout(collector_for, critic_sink=critic.append)(
+        slime_args(), 7, Prompts()
     )
-    with pytest.raises(ValueError, match="no actor segments"):
-        await filtered(None, Sample())
-    assert len(critic) == 1  # filtering actor edges leaves critic targets alone
+
+    groups = output.samples
+    assert len(groups) == 3
+    assert sorted(p.label for p in problems) == ["0", "1", "2"]
+    for slot, group in enumerate(groups):
+        assert group, "every tree contributes samples"
+        assert {s.rollout_id for s in group} == {slot}
+        assert all(s.metadata["focus"]["lane"] == "actor" for s in group)
+        assert {s.metadata["focus"]["training"]["tree"] for s in group} == {slot}
+    assert len(critic) == 1  # one call per step
+    assert {r["metadata"]["training"]["rollout_step"] for r in critic[0]} == {7}
+    assert output.metrics["focus/trees"] == 3.0
+    assert output.metrics["focus/replaced_trees"] == 0.0
 
 
-@pytest.mark.parametrize("own", [True, False])
-async def test_the_collector_lifecycle_is_the_factory_s(
-    slime_modules: list[Any], monkeypatch: pytest.MonkeyPatch, own: bool
-) -> None:
-    closed: list[object] = []
+def test_the_sample_reward_is_the_focus_weight_exactly(stub: Stub) -> None:
+    weights = iter([0.123456789, -7.25, 1e-9])
+    stub.collect(lambda prompt: _batch(next(weights)))
+    rollout = make_rollout(_simple, max_concurrent_trees=1)
+    groups = rollout(slime_args(), 0, Prompts()).samples
+    assert [g[0].reward for g in groups] == [0.123456789, -7.25, 1e-9]
 
-    class Services(ExecutionServices):
-        async def aclose(self) -> None:
-            closed.append(self)
-            await super().aclose()
 
-    services = Services()
-    monkeypatch.setattr(slime_integration, "_policy_for", lambda args, **_: _scripted())
-
-    async def collect(self: Collector, prompt: Any, *, workspace: Any = None) -> Batch:
+def test_failed_trees_are_replaced_until_the_budget_is_spent(stub: Stub) -> None:
+    def batch_for(prompt: str) -> Batch:
+        if prompt in {"p1", "p3"}:
+            raise RuntimeError("lean server down")
         return _batch()
 
-    monkeypatch.setattr(Collector, "collect", collect)
+    stub.collect(batch_for)
+    prompts = Prompts()
+    output = make_rollout(_simple, max_concurrent_trees=1)(slime_args(), 0, prompts)
+    assert len(output.samples) == 3
+    assert output.metrics["focus/replaced_trees"] == 2.0
+    assert prompts.drawn == [0, 1, 2, 3, 4]
+    assert sorted(g[0].index for g in output.samples) == [0, 2, 4]
 
-    def collector_for(policy: Any, problem: Problem) -> Any:
-        collector = _collector(policy, own=own)
-        collector.agent.services = services
-        return collector
+    with pytest.raises(RuntimeError, match="already replaced"):
+        make_rollout(_simple, max_replacements=1, max_concurrent_trees=1)(
+            slime_args(), 0, Prompts()
+        )
 
-    generate = make_generate(collector_for)
-    await generate(None, Sample(index=1))
-    await generate(None, Sample(index=2))
-    assert closed == ([services, services] if own else [])
-    await services.aclose()
+
+def test_extra_trees_drop_the_slowest_and_keep_the_step_size(stub: Stub) -> None:
+    """With two extra trees, the two slowest are cancelled; the step still holds
+    exactly --rollout-batch-size trees with unique rollout ids."""
+    delay = {"p0": 0.3, "p3": 0.3}
+
+    async def collect(self: Collector, prompt: Any, *, workspace: Any = None) -> Batch:
+        await asyncio.sleep(delay.get(prompt, 0.0))
+        return _batch()
+
+    stub.monkeypatch.setattr(Collector, "collect", collect)
+    output = make_rollout(_simple, extra_trees=2)(slime_args(), 0, Prompts())
+    assert sorted(g[0].index for g in output.samples) == [1, 2, 4]
+    ids = [g[0].rollout_id for g in output.samples]
+    assert len(set(ids)) == 3
+    assert output.metrics["focus/tree_seconds_max"] < 0.3
+
+
+def test_a_tree_over_its_time_limit_is_replaced(stub: Stub) -> None:
+    async def collect(self: Collector, prompt: Any, *, workspace: Any = None) -> Batch:
+        if prompt == "p1":
+            await asyncio.sleep(5)
+        return _batch()
+
+    stub.monkeypatch.setattr(Collector, "collect", collect)
+    output = make_rollout(_simple, tree_timeout=0.2)(slime_args(), 0, Prompts())
+    assert output.metrics["focus/replaced_trees"] == 1.0
+    assert sorted(g[0].index for g in output.samples) == [0, 2, 3]
+
+
+def test_each_optimizer_step_is_padded_to_the_data_parallel_size(stub: Stub) -> None:
+    """Slime asserts on a step whose samples it cannot split evenly across DP ranks;
+    padding samples fix the count and train nothing."""
+    stub.collect(lambda prompt: _batch(1.5))  # one span per tree
+    args = slime_args(
+        rollout_batch_size=6,
+        global_batch_size=3,
+        actor_num_gpus_per_node=8,
+        tensor_model_parallel_size=2,  # 4 data-parallel ranks
+    )
+    output = make_rollout(_simple)(args, 0, Prompts())
+    groups = output.samples
+    for start in (0, 3):
+        step = groups[start : start + 3]
+        assert sum(len(g) for g in step) == 4
+        pads = [s for s in step[-1] if s.metadata["focus"].get("padding")]
+        assert len(pads) == 1
+        assert pads[0].loss_mask == [0]
+        assert pads[0].reward == 0.0
+        assert pads[0].rollout_id == step[-1][0].rollout_id
+        assert len(pads[0].tokens) == 2
+        assert pads[0].response_length == 1
+    assert output.metrics["focus/padding_samples"] == 2.0
+    assert output.metrics["focus/actor_spans"] == 6.0
+
+
+def test_the_actor_s_role_overrides_decide_padding_and_checks(stub: Stub) -> None:
+    """With --megatron-config-path, Slime trains with role-overridden args: their
+    parallel sizes set the padding, and their settings are the ones checked."""
+    stub.collect(lambda prompt: _batch(1.5))
+    args = slime_args(
+        megatron_config_path="megatron.yaml",
+        rollout_batch_size=6,
+        global_batch_size=3,
+        actor_num_gpus_per_node=8,
+    )
+    stub.role_overrides = {"tensor_model_parallel_size": 2}  # 4 ranks, not 8
+    output = make_rollout(_simple)(args, 0, Prompts())
+    assert output.metrics["focus/padding_samples"] == 2.0
+
+    stub.role_overrides = {"custom_advantage_function_path": None}
+    with pytest.raises(ValueError, match="custom_advantage_function_path"):
+        make_rollout(_simple)(args, 0, Prompts())
+
+
+def test_virtual_pipeline_parallelism_is_refused(stub: Stub) -> None:
+    stub.collect(lambda prompt: _batch())
+    with pytest.raises(ValueError, match="virtual pipeline"):
+        make_rollout(_simple)(
+            slime_args(virtual_pipeline_model_parallel_size=2), 0, Prompts()
+        )
+
+
+def test_a_partial_collection_is_a_failure_unless_allowed(stub: Stub) -> None:
+    stub.collect(lambda prompt: _batch(failures=1.0))
+    with pytest.raises(RuntimeError, match="already replaced"):
+        make_rollout(_simple, max_replacements=0)(slime_args(), 0, Prompts())
+    kept = make_rollout(_simple, allow_partial=True)(slime_args(), 0, Prompts())
+    assert len(kept.samples) == 3
+
+
+def test_the_rollout_refuses_slime_settings_before_collecting(stub: Stub) -> None:
+    built: list[Any] = []
+    rollout = make_rollout(lambda policy, problem: built.append(problem))
+    with pytest.raises(ValueError, match="normalize_advantages"):
+        rollout(slime_args(normalize_advantages=True), 0, Prompts())
+    assert built == []
+
+
+def test_evaluation_is_routed_by_the_flags_not_the_rollout(stub: Stub) -> None:
+    with pytest.raises(ValueError, match="--evaluate"):
+        make_rollout(_simple)(slime_args(), 3, Prompts(), evaluation=True)
+
+
+# -- the settings contract -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("override", "named"),
+    [
+        ({"advantage_estimator": "gspo"}, "advantage_estimator"),
+        ({"advantage_estimator": "ppo"}, "advantage_estimator"),
+        ({"custom_advantage_function_path": "slime.x"}, "advantage_function"),
+        ({"custom_pg_loss_reducer_function_path": None}, "reducer"),
+        ({"normalize_advantages": True}, "normalize_advantages"),
+        ({"use_opd": True}, "use_opd"),
+        ({"kl_coef": 0.01}, "kl_coef"),
+        ({"use_kl_loss": True}, "use_kl_loss"),
+        ({"entropy_coef": 0.001}, "entropy_coef"),
+        ({"use_tis": True}, "use_tis"),
+        ({"get_mismatch_metrics": True}, "get_mismatch_metrics"),
+        ({"custom_tis_function_path": "x.y"}, "custom_tis_function_path"),
+        ({"use_opsm": True}, "use_opsm"),
+        ({"eps_clip_c": 3.0}, "eps_clip_c"),
+        ({"calculate_per_token_loss": True}, "calculate_per_token_loss"),
+        ({"context_parallel_size": 2}, "context_parallel_size"),
+        ({"loss_type": "custom_loss"}, "loss_type"),
+        ({"rollout_data_postprocess_path": "x.y"}, "rollout_data_postprocess_path"),
+    ],
+)
+def test_training_settings_that_change_the_advantage_are_refused(
+    override: dict[str, Any], named: str
+) -> None:
+    with pytest.raises(ValueError, match=named):
+        check_train_args(slime_args(**override))
+
+
+@pytest.mark.parametrize(
+    ("override", "named"),
+    [
+        ({"n_samples_per_prompt": 4}, "n-samples-per-prompt"),
+        ({"rollout_global_dataset": False}, "global dataset"),
+        ({"use_dynamic_batch_size": False}, "use-dynamic-batch-size"),
+        ({"rollout_batch_size": 5, "global_batch_size": 2}, "multiple"),
+        ({"custom_reward_post_process_path": None}, "reward-post-process"),
+        ({"custom_convert_samples_to_train_data_path": "x.y"}, "conversion"),
+        ({"reward_key": "score"}, "reward_key"),
+        ({"partial_rollout": True}, "partial-rollout"),
+        ({"dynamic_sampling_filter_path": "x.y"}, "filters"),
+        ({"over_sampling_batch_size": 64}, "over-sampling"),
+        ({"entropy_coef": 0.01}, "entropy_coef"),  # training rules too
+    ],
+)
+def test_rollout_settings_that_drop_trees_or_rewrite_rewards_are_refused(
+    override: dict[str, Any], named: str
+) -> None:
+    with pytest.raises(ValueError, match=named):
+        check_rollout_args(slime_args(**override))
+
+
+def test_every_problem_is_reported_at_once() -> None:
+    with pytest.raises(ValueError, match=r"(?s)entropy_coef.*use_tis"):
+        check_train_args(slime_args(use_tis=True, entropy_coef=0.1))
+
+
+def test_a_slime_without_a_checked_setting_is_refused() -> None:
+    args = slime_args()
+    del args.use_opsm
+    with pytest.raises(ValueError, match=r"use_opsm.*3edd3682"):
+        check_train_args(args)
+
+
+def test_the_printed_flags_satisfy_the_checks() -> None:
+    flags = required_flags("my_task.generate_rollout", "my_task.evaluate")
+    line = " ".join(flags)
+    for flag, value in [
+        ("--custom-reward-post-process-path", REWARD_POST_PROCESS),
+        ("--custom-advantage-function-path", ADVANTAGE_FUNCTION),
+        ("--custom-pg-loss-reducer-function-path", PG_LOSS_REDUCER),
+        ("--custom-generate-function-path", "my_task.evaluate"),
+        ("--n-samples-per-prompt", "1"),
+        ("--advantage-estimator", "grpo"),
+    ]:
+        assert f"{flag} {value}" in line
+    assert "--use-dynamic-batch-size" in flags
+    check_rollout_args(slime_args())  # the configuration those flags describe
+
+
+def test_the_flags_command_prints_one_command_line(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    flags_main(["flags", "--rollout", "my_task.generate_rollout"])
+    line = capsys.readouterr().out.strip()
+    assert line.startswith("--rollout-function-path my_task.generate_rollout")
+    assert "--custom-generate-function-path" not in line
+
+
+# -- the hooks -------------------------------------------------------------------------
+
+
+def test_reward_post_processing_returns_the_weights_unchanged() -> None:
+    samples = [SimpleNamespace(reward=0.3), SimpleNamespace(reward=-0.2)]
+    assert preserve_advantages(None, samples) == ([0.3, -0.2], [0.3, -0.2])
+    with pytest.raises(ValueError, match="reward-key"):
+        preserve_advantages(None, [SimpleNamespace(reward={"score": 1.0})])
+    with pytest.raises(ValueError, match="Non-finite"):
+        preserve_advantages(None, [SimpleNamespace(reward=float("nan"))])
+
+
+def test_the_advantage_hook_needs_only_loss_masks() -> None:
+    """Slime leaves ``log_probs`` unset when it reuses the training forward's."""
+    torch = pytest.importorskip("torch")
+    data: dict[str, Any] = {
+        "loss_masks": [torch.tensor([1, 0, 1], dtype=torch.int), torch.tensor([1])],
+        "rewards": [0.3, -0.2],
+    }
+    advantages(slime_args(), data)
+    assert [a.tolist() for a in data["advantages"]] == [
+        [torch.tensor(0.3).item()] * 3,
+        [torch.tensor(-0.2).item()],
+    ]
+    assert all(a.dtype == torch.float32 for a in data["advantages"])
+    assert all(r.abs().sum() == 0 for r in data["returns"])
+
+
+def test_the_advantage_hook_rechecks_the_actor_s_args() -> None:
+    torch = pytest.importorskip("torch")
+    data = {"loss_masks": [torch.tensor([1])], "rewards": [1.0]}
+    with pytest.raises(ValueError, match="normalize_advantages"):
+        advantages(slime_args(normalize_advantages=True), data)
+    with pytest.raises(ValueError, match="response length"):
+        advantages(slime_args(), {**data, "log_probs": [torch.tensor([0.0, 0.0])]})
+
+
+def test_the_reducer_sums_masked_tokens_and_refuses_split_responses() -> None:
+    torch = pytest.importorskip("torch")
+    masks = [torch.tensor([1, 0]), torch.tensor([1])]
+    loss = torch.tensor([2.0, 5.0, 3.0])
+    assert sum_policy_tokens([4, 3], [2, 1], masks)(loss).item() == 5.0
+    with pytest.raises(ValueError, match="calculate-per-token-loss"):
+        sum_policy_tokens([4], [2], masks, calculate_per_token_loss=True)
+    with pytest.raises(ValueError, match="context parallel"):
+        sum_policy_tokens([4, 3], [3, 1], masks)
+
+
+# -- conversions -----------------------------------------------------------------------
 
 
 def test_to_sample_aligns_the_response_and_keeps_tool_output_masked() -> None:
@@ -264,8 +533,8 @@ def test_to_sample_aligns_the_response_and_keeps_tool_output_masked() -> None:
         "reward": 0.4,
         "metadata": {"lane": "actor"},
     }
-    source = Sample(index=None, metadata={"task": "t"}, rollout_id=3)
-    sample = to_sample(record, source, FakeChatTokenizer(), Sample)
+    source = Sample(index=None, metadata={"task": "t"})
+    sample = to_sample(record, source, FakeChatTokenizer(), rollout_id=3)
 
     assert sample.tokens == [1, 2, 3, 4, 5]
     assert sample.response_length == 4
@@ -283,20 +552,13 @@ def test_to_sample_aligns_the_response_and_keeps_tool_output_masked() -> None:
         ({**record, "logprobs": [0.0]}, "Misaligned"),
     ):
         with pytest.raises(ValueError, match=reason):
-            to_sample(bad, Sample(), FakeChatTokenizer(), Sample)
-    with pytest.raises(ValueError, match="index or rollout_id"):
-        to_sample(record, Sample(index=None), FakeChatTokenizer(), Sample)
+            to_sample(bad, Sample(), FakeChatTokenizer(), rollout_id=0)
 
 
-async def test_evaluate_scores_one_unbranched_rollout(
-    slime_modules: list[Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        slime_integration, "_policy_for", lambda args, **_: _scripted(_submit())
-    )
+async def test_evaluate_scores_one_unbranched_rollout(stub: Stub) -> None:
     built: list[Problem] = []
 
-    def collector_for(policy: Any, problem: Problem) -> Any:
+    def collector_for(policy: Any, problem: Problem) -> Collector:
         built.append(problem)
         return _collector(policy)
 
@@ -311,46 +573,109 @@ async def test_evaluate_scores_one_unbranched_rollout(
 
 
 def test_policy_for_serves_slime_s_router(
-    slime_modules: list[Any], monkeypatch: pytest.MonkeyPatch
+    stub: Stub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(slime_integration, "_tokenizer", lambda _: FakeChatTokenizer())
-    args = SimpleNamespace(
-        hf_checkpoint="org/model", sglang_router_ip="router", sglang_router_port=9000
+    from focus.generation.policy import PolicyFormat
+
+    tokenizer = FakeChatTokenizer()
+    samples_module._format.cache_clear()
+    monkeypatch.setattr(
+        samples_module,
+        "_format",
+        lambda checkpoint, profile: PolicyFormat.resolve(
+            checkpoint, tokenizer=tokenizer, profile=profile
+        ),
     )
-    policy = _policy_for(args, profile="hermes")
+    policy = samples_module.policy_for(slime_args(), profile="hermes")
     assert policy.model == "org/model"
     assert policy._url == "http://router:9000/generate"
-    assert isinstance(policy.format.parser, HermesToolCallParser)
+    assert isinstance(policy.format.dialect, HermesDialect)
 
 
 def test_problem_of_reads_slime_s_sample() -> None:
-    problem = _problem_of(Sample(index=4, metadata={"k": "v"}))
+    problem = samples_module.problem_of(Sample(index=4, metadata={"k": "v"}))
     assert problem == Problem("solve it", "42", 4, {"k": "v"})
 
 
-def test_reward_post_processing_keeps_advantages() -> None:
-    samples = [SimpleNamespace(reward=0.3), SimpleNamespace(reward=-0.2)]
-    assert preserve_advantages(None, samples) == ([0.3, -0.2], [0.3, -0.2])
+# -- the served critic's step protocol -------------------------------------------------
 
 
-def test_the_policy_loss_keeps_each_segment_s_advantage() -> None:
-    torch = pytest.importorskip("torch")
-    from focus.integrations.slime import advantages, sum_policy_tokens
+class StepRecorder:
+    """A step critic that records the protocol calls it receives."""
 
-    # At ratio 1, the PPO gradient for each selected token is -advantage.
-    lp = [torch.tensor([-0.5, -0.5]), torch.tensor([-0.5])]
-    masks = [torch.tensor([1, 0]), torch.tensor([1])]
-    data: dict[str, Any] = {"rollout_log_probs": lp, "rewards": [0.3, -0.2]}
-    args = SimpleNamespace(use_rollout_logprobs=True, normalize_advantages=False)
-    advantages(args, data)
-    current = torch.cat(lp).clone().requires_grad_()
-    ratio = (current - torch.cat(lp)).exp()
-    adv = torch.cat(data["advantages"])
-    per_token = -torch.minimum(ratio * adv, ratio.clamp(0.8, 1.2) * adv)
-    sum_policy_tokens([4, 3], [2, 1], masks)(per_token).backward()
-    torch.testing.assert_close(current.grad, torch.tensor([-0.3, 0.0, 0.2]))
-    assert all(r.abs().sum() == 0 for r in data["returns"])
-    with pytest.raises(ValueError, match="unnormalized"):
-        advantages(SimpleNamespace(normalize_advantages=True), data)
-    with pytest.raises(ValueError, match="rollout-based"):
-        sum_policy_tokens([4], [2], masks, calculate_per_token_loss=True)
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, int, int]] = []
+
+    async def begin_step(self, step: int) -> str:
+        self.calls.append(("begin", step, 0))
+        return f"v{step}"
+
+    async def end_step(self, step: int, records: Any) -> None:
+        self.calls.append(("end", step, len(records)))
+
+
+def test_each_rollout_step_begins_and_ends_a_critic_step(stub: Stub) -> None:
+    stub.collect(lambda prompt: _batch())  # one critic record per tree
+    critic = StepRecorder()
+    rollout = make_rollout(_simple, critic=critic)
+    rollout(slime_args(), 4, Prompts())
+    rollout(slime_args(), 5, Prompts())
+    assert critic.calls == [
+        ("begin", 4, 0),
+        ("end", 4, 3),
+        ("begin", 5, 0),
+        ("end", 5, 3),
+    ]
+
+
+def searching(critic: Any) -> Any:
+    """A collector factory whose search scores with ``critic()``, a fresh client."""
+
+    def collector_for(policy: Any, problem: Problem) -> Collector:
+        agent = Agent(policy=policy, env=SubmitEnv([]), system_prompt="sys")
+        search = Search([Phase(Fifo(), 2, max_children=3)], max_concurrency=1)
+        return Collector(agent, critic=critic(), search=search)
+
+    return collector_for
+
+
+def test_search_scores_with_the_critic_trained_on_the_previous_step(
+    stub: Stub, tmp_path: Any
+) -> None:
+    """Two Slime rollout steps against a real critic server, scored through a client
+    the collectors build themselves: step 1 is scored by the critic trained on
+    step 0's targets, and no prediction of step 0 by it."""
+    pytest.importorskip("accelerate")
+    pytest.importorskip("fastapi")
+    from focus.services.critic.server import create_app
+    from focus.services.critic.service import CriticService
+    from tests.services.test_critic_service import served, tiny_learner
+
+    learner = tiny_learner(max_length=1024, max_tokens_per_microbatch=4096)
+    service = CriticService(learner, run_dir=tmp_path)
+    service.start()
+    app = create_app(service)
+
+    def client() -> Any:
+        return served(service, app)
+
+    scored: list[str] = []
+    predict = service._predict
+
+    def recording(ops: Any) -> None:
+        scored.append(service._current_version())
+        predict(ops)
+
+    stub.monkeypatch.setattr(service, "_predict", recording)
+
+    rollout = make_rollout(searching(client), critic=client())
+    try:
+        first = rollout(slime_args(), 0, Prompts())
+        second = rollout(slime_args(), 1, Prompts())
+    finally:
+        service.stop()
+    assert first.metrics["focus/critic_records"] > 0
+    assert len(second.samples) == 3
+    assert set(scored) == {"v0", "v1"}
+    assert scored == sorted(scored)  # step 0 scored with v0 throughout, step 1 with v1
+    assert service.status()["trained_step"] == 1

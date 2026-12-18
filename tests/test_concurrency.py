@@ -45,7 +45,7 @@ from focus.generation import (
     PolicyFormat,
     SamplingParams,
 )
-from focus.generation.parsing import HermesToolCallParser, ToolTurn
+from focus.generation.dialects import HermesDialect, ToolTurn
 from focus.harness import Agent, Env, RoundBudget, StepResult, Workspace
 from focus.harness.turn import Turn
 from focus.preparation.records import Batch
@@ -604,7 +604,7 @@ class RoundEnv(Env[Round, ToolTurn]):
         )
 
 
-class JitterGenerator(Policy[Any]):
+class JitterGenerator(Policy):
     """A cycling generator that answers after a seed-chosen number of loop turns.
 
     The staggering is the point: with several expansions in flight, whose generate
@@ -670,7 +670,7 @@ def _runtime(
     runner: Agent[Round, ToolTurn] = Agent(
         policy=Policy(
             format=PolicyFormat(
-                "custom", ChatCodec(FakeChatTokenizer()), HermesToolCallParser()
+                "custom", HermesDialect(ChatCodec(FakeChatTokenizer()))
             ),
             complete=(generator).agenerate_tokens,
             exact=(generator).provides_exact_tokens,

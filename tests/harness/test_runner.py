@@ -16,7 +16,7 @@ from focus.generation import (
     SamplingParams,
     TokenId,
 )
-from focus.generation.parsing import HermesToolCallParser, TextActionParser
+from focus.generation.dialects import HermesDialect, PlainDialect
 from focus.generation.policy import Policy
 from focus.harness import (
     Agent,
@@ -225,9 +225,7 @@ async def test_nested_prefixes_share_the_ids_they_agree_on() -> None:
     """
     runner = Agent(
         policy=Policy(
-            format=PolicyFormat(
-                "custom", ChatCodec(BigIdTokenizer()), TextActionParser()
-            ),
+            format=PolicyFormat("custom", PlainDialect(ChatCodec(BigIdTokenizer()))),
             complete=(BigIdGenerator(["go"] * 12)).agenerate_tokens,
         ),
         env=ToyEnv(done_at=12),
@@ -657,7 +655,7 @@ async def test_a_storage_tool_with_no_store_behind_it_is_refused_at_the_root() -
     runner = toy_runner(
         ScriptedGenerator(["go"]),
         env=SubmitEnv([StorageTool()]),
-        parser=HermesToolCallParser(),
+        dialect=HermesDialect,
     )
 
     # The tool reports its missing capability before model generation.
@@ -871,3 +869,33 @@ async def test_bare_truncation_at_fold_emits_one_unselectable_endpoint():
     assert chain[0].truncated
     assert not chain[0].forkable
     assert not chain[0].done
+
+
+@pytest.mark.asyncio
+async def test_turns_record_the_dialects_spans_and_issues() -> None:
+    """The agent stores what the dialect read each completion token as, and what it
+    found wrong -- beside the tokens, where packing and training read them."""
+    from itertools import pairwise
+
+    from focus.generation.dialects import Issue
+    from tests.helpers import SubmitEnv, tool_call
+
+    reply = "think</think>" + tool_call("submit", answer="42")
+    sloppy = "think</think><tool_call>not json</tool_call>"
+    runner = toy_runner(
+        ScriptedGenerator([sloppy, reply]),
+        env=SubmitEnv(),
+        dialect=HermesDialect,
+        max_steps=4,
+    )
+    result = await complete(runner, "q")
+
+    first, second = result.turns
+    assert first.issues == (Issue.UNDECODABLE_CALL,)
+    assert second.issues == ()
+    for logged in result.turns:
+        spans = logged.spans
+        assert spans[0].start == 0
+        assert spans[-1].end == len(logged.tokens)
+        assert all(a.end == b.start for a, b in pairwise(spans))
+    assert [s.kind for s in second.spans] == ["reasoning", "markup", "call"]

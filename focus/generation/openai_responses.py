@@ -64,7 +64,7 @@ class OpenAIResponsesPolicy(NativePolicy):
         self,
         *,
         model: str,
-        format: PolicyFormat[Any] | None = None,
+        format: PolicyFormat | None = None,
         default_params: SamplingParams | None = None,
         api_key: str | None = None,
         base_url: str | None = None,

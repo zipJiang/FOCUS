@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from focus.generation.parsing.hermes import HermesToolCallParser
+from focus.generation.dialects import HermesDialect
 from tests.helpers import ScriptedGenerator, tool_call, toy_runner
 from tests.protocols.helpers import KeepRecent
 
@@ -10,7 +10,7 @@ from tests.protocols.helpers import KeepRecent
 async def test_custom_protocol_changes_context_without_task_transition():
     runner = toy_runner(
         ScriptedGenerator([tool_call("keep_recent", n=1)]),
-        parser=HermesToolCallParser(),
+        dialect=HermesDialect,
         context=KeepRecent(),
     )
     root = await runner.start("question")
@@ -32,7 +32,7 @@ async def test_mixed_mutations_are_rejected_without_partial_execution():
         ]
     )
     runner = toy_runner(
-        ScriptedGenerator([text]), parser=HermesToolCallParser(), context=KeepRecent()
+        ScriptedGenerator([text]), dialect=HermesDialect, context=KeepRecent()
     )
     result = await runner.advance(await runner.start("question"))
     assert result.context_version == 0
@@ -53,7 +53,7 @@ async def test_programming_failures_are_not_reported_as_invalid_model_actions():
 
     runner = toy_runner(
         ScriptedGenerator([tool_call("break")]),
-        parser=HermesToolCallParser(),
+        dialect=HermesDialect,
         context=Broken(),
     )
     with pytest.raises(KeyError, match="backend not registered"):
@@ -68,7 +68,7 @@ async def test_invalid_custom_arguments_preserve_context(arguments):
         + "</tool_call>"
     )
     runner = toy_runner(
-        ScriptedGenerator([text]), parser=HermesToolCallParser(), context=KeepRecent()
+        ScriptedGenerator([text]), dialect=HermesDialect, context=KeepRecent()
     )
     try:
         root = await runner.start("question")
@@ -86,7 +86,7 @@ async def test_context_operations_obey_runner_step_limit():
     generator = ScriptedGenerator([tool_call("keep_recent", n=1)])
     runner = toy_runner(
         generator,
-        parser=HermesToolCallParser(),
+        dialect=HermesDialect,
         context=KeepRecent(),
         max_steps=2,
         finish_prompt=None,

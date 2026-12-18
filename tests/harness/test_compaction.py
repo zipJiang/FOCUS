@@ -18,11 +18,12 @@ from focus.context import (
 from focus.context.compaction._env import STORE_FIRST, FoldEnv, FoldState
 from focus.context.compaction.agentic import _EMPTY_KEPT
 from focus.generation import GenerateResult
-from focus.generation.parsing import (
-    ActionParser,
-    HermesToolCallParser,
-    NativeToolCallParser,
-    QwenXMLToolCallParser,
+from focus.generation.dialects import (
+    Dialect,
+    HermesDialect,
+    NativeDialect,
+    QwenXMLDialect,
+    ToolTurn,
 )
 from focus.harness import (
     Agent,
@@ -32,6 +33,7 @@ from focus.harness import (
     RoundBudget,
     StorageTool,
     SubmitFields,
+    SubmitTool,
     ToolEnv,
     Workspace,
     regions,
@@ -41,6 +43,7 @@ from tests.helpers import (
     FakeChatTokenizer,
     ScriptedGenerator,
     complete,
+    parse_turn,
     tool_call,
     toy_runner,
 )
@@ -62,7 +65,7 @@ def _reply(text: str) -> str:
 
 
 def _folding_runner(
-    gen: ScriptedGenerator, parser: ActionParser[Any] | None = None
+    gen: ScriptedGenerator, dialect: type[Dialect] = HermesDialect
 ) -> Agent[Any, Any]:
     """The rollout a compaction is folding.
 
@@ -70,7 +73,7 @@ def _folding_runner(
     the tool dialect and the policy object. The fold runs on its own ``FoldEnv``,
     so this runner's env is never stepped.
     """
-    return toy_runner(gen, parser=parser or HermesToolCallParser())
+    return toy_runner(gen, dialect=dialect)
 
 
 def _compaction(
@@ -89,8 +92,8 @@ def _compaction(
     )
 
 
-def _parse(text: str):
-    return HermesToolCallParser().parse(GenerateResult(text=text, tokens=()))
+def _parse(text: str) -> ToolTurn:
+    return parse_turn(text)
 
 
 def _decode(prefix: tuple[int, ...]) -> str:
@@ -472,7 +475,7 @@ async def test_a_toolless_fold_under_a_native_policy_keeps_its_reply() -> None:
     gen = _ChannelScripted(["reasoning\n</think>\n\nkept summary"])
     c = replace(
         _compaction([{"role": "user", "content": "grown"}], ws, gen),
-        agent=_folding_runner(gen, parser=NativeToolCallParser()),
+        agent=_folding_runner(gen, dialect=NativeDialect),
     )
 
     result = await Summarize[None](max_interactions=8).compact(c)
@@ -660,7 +663,7 @@ async def test_the_fold_speaks_the_rollout_s_tool_dialect() -> None:
     gen = ScriptedGenerator([_xml_store("author", "Christie"), _reply("kept")])
     c = replace(
         _compaction([{"role": "user", "content": "grown"}], ws, gen),
-        agent=_folding_runner(gen, QwenXMLToolCallParser()),
+        agent=_folding_runner(gen, QwenXMLDialect),
     )
 
     await Summarize[None](max_interactions=4).compact(c)
@@ -677,7 +680,7 @@ async def test_a_rollout_folds_by_deriving_the_runner_it_is_already_using() -> N
     )
     runner: Agent[Any, Any] = toy_runner(
         gen,
-        parser=HermesToolCallParser(),
+        dialect=HermesDialect,
         compactor=Summarize[None](max_prompt_tokens=1, max_interactions=4),
     )
 
@@ -744,7 +747,7 @@ class _RoundEnv(ToolEnv[RoundState]):
     """A two-calls-per-round task. Neither half of the budget is written by hand."""
 
     def __init__(self, budget: int) -> None:
-        super().__init__([_Probe()])
+        super().__init__([_Probe(), SubmitTool()])
         self._budget = budget
 
     async def initial_state(self) -> RoundState:
@@ -772,7 +775,7 @@ async def test_the_default_budget_compactor_folds_a_spent_round() -> None:
     runner = toy_runner(
         gen,
         env=_RoundEnv(2),
-        parser=HermesToolCallParser(),
+        dialect=HermesDialect,
         compactor=build_budget(),  # every knob at its default
         max_steps=4,
     )
@@ -825,7 +828,7 @@ async def test_a_state_without_a_round_budget_is_refused_at_the_root() -> None:
     `AttributeError` that the scheduler logged as one dead rollout among many.
     """
     runner = toy_runner(
-        parser=HermesToolCallParser(),
+        dialect=HermesDialect,
         gen=ScriptedGenerator(["x"]),
         env=_BudgetlessEnv([]),
         compactor=build_budget(),
@@ -839,7 +842,7 @@ async def test_a_state_without_a_round_budget_is_refused_at_the_root() -> None:
 async def test_a_round_budget_left_at_its_default_is_refused_at_the_root() -> None:
     """`calls_max=0` means unconfigured, and the fold that would hang never starts."""
     runner = toy_runner(
-        parser=HermesToolCallParser(),
+        dialect=HermesDialect,
         gen=ScriptedGenerator(["x"]),
         env=_UnconfiguredEnv([]),
         compactor=build_budget(),
@@ -852,7 +855,7 @@ async def test_a_round_budget_left_at_its_default_is_refused_at_the_root() -> No
 @pytest.mark.asyncio
 async def test_a_state_that_carries_the_budget_passes_the_check() -> None:
     runner = toy_runner(
-        parser=HermesToolCallParser(),
+        dialect=HermesDialect,
         gen=ScriptedGenerator(["x"]),
         env=_RoundEnv(2),
         compactor=build_budget(),
@@ -867,7 +870,7 @@ async def test_a_state_that_carries_the_budget_passes_the_check() -> None:
 async def test_a_runner_without_a_compactor_asks_no_trigger_at_all() -> None:
     """`compactor=None` is a single unbounded context: there is no contract to check."""
     runner = toy_runner(
-        ScriptedGenerator(["x"]), env=_BudgetlessEnv([]), parser=HermesToolCallParser()
+        ScriptedGenerator(["x"]), env=_BudgetlessEnv([]), dialect=HermesDialect
     )
 
     assert await runner.start("q") is not None

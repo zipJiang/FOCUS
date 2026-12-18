@@ -13,10 +13,11 @@ from focus.context import AnyOf, PromptTokens, StateCounter, Summarize
 from focus.context.base import AppendOnly
 from focus.context.compaction.agentic import DEFAULT_INSTRUCTION
 from focus.generation import Policy, SamplingParams
-from focus.generation.parsing import ToolTurn
+from focus.generation.dialects import ToolTurn
 from focus.harness import Agent, NullWorkspace, RoundBudget, SubmitFields, ToolEnv
 from focus.harness.env import StepResult
 from focus.harness.tools.dispatch import tool_reply
+from focus.harness.tools.submission import SubmitTool
 
 COMPACTION_SCHEMA = """
 
@@ -153,6 +154,7 @@ class SearchEnv(ToolEnv[State]):
             BrowserSearch(archive, top_k, snippet_chars),
             BrowserOpen(archive, read_chars),
             BrowserFind(archive, read_chars),
+            SubmitTool(),
         ]
         super().__init__(tools=tools)
 
@@ -168,8 +170,9 @@ class SearchEnv(ToolEnv[State]):
         return rollout.turns_taken >= rollout.state.task_limit - 1
 
     def finish_tools(self, tools):
-        """Offer only the submit tool on the final-answer turn."""
-        return tuple(t for t in tools if t["function"]["name"] == "submit")
+        """Offer only the terminal (submit) tool on the final-answer turn."""
+        terminal = {tool.name for tool in self.terminal_tools}
+        return tuple(t for t in tools if t["function"]["name"] in terminal)
 
     def on_compaction_failure(self, state, reasons):
         return replace(state, answer=None, compaction_failure=reasons)
@@ -198,7 +201,7 @@ class SearchEnv(ToolEnv[State]):
 
 
 def make_agent(
-    policy: Policy[ToolTurn],
+    policy: Policy,
     prompt_limit=14336,
     call_budget=10,
     *,
@@ -238,7 +241,7 @@ def make_agent(
             temperature=compactor_temperature, top_p=compactor_top_p
         ),
     )
-    from .browser import FINISH_PROMPT, SYSTEM
+    from .browser import SYSTEM, finish_prompt
 
     return Agent(
         policy=policy,
@@ -247,7 +250,10 @@ def make_agent(
         context=AppendOnly() if no_compact else compactor,
         sampling_params=SamplingParams(max_tokens=16384, temperature=None, top_p=None),
         max_steps=max_steps,
-        finish_prompt={"role": "user", "content": FINISH_PROMPT},
+        finish_prompt={
+            "role": "user",
+            "content": finish_prompt(policy.format.dialect),
+        },
         context_limit=context_limit,
         on_compaction_failure=compaction_failure,
     )

@@ -9,12 +9,12 @@ observe, finish, with its own nudge and its own budget handling -- drifting from
 every rollout uses.
 
 The protocol is the older, tool-free one: **a reply with no tool call ends the fold, and
-its text is the context to keep.** That is deliberately not the rollout's ``submit``
+its text is the context to keep.** That is deliberately not a rollout's terminal-tool
 convention (see the package docstring): a rollout produces an answer worth typing and
 worth confirming, while a fold produces the text the agent keeps working from, so the
 reply simply *is* the payload.
-:class:`~focus.harness.tools.environment.ToolEnv` already spells that
-convention ``submit=None``, so this env is one line of configuration plus three hooks.
+:class:`~focus.harness.tools.environment.ToolEnv` ends that way whenever an env
+registers no terminal tool, so this env is its tools plus three hooks.
 
 One nudge, not a loop: the convention that ends a fold ("no tool call = done") is also
 the cheapest turn to produce, so a model asked for a summary writes the whole thing in
@@ -26,12 +26,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import Any
 
-from focus.generation.parsing import ToolTurn
+from focus.generation.dialects import ToolTurn
 from focus.harness.env import StepResult
 from focus.harness.tools import Tool
 from focus.harness.tools.environment import ToolEnv
+from focus.harness.tools.submission import Submission
 from focus.harness.workspace import Workspace
 
 #: Sent once, when a fold's first reply ends it without ever having called a tool.
@@ -66,7 +66,7 @@ class FoldEnv(ToolEnv[FoldState]):
     """
 
     def __init__(self, tools: Sequence[Tool] = ()) -> None:
-        super().__init__(tools, submit=None)
+        super().__init__(tools)
 
     async def initial_state(self) -> FoldState:
         return FoldState()
@@ -97,7 +97,7 @@ class FoldEnv(ToolEnv[FoldState]):
         return replace(state, used_tools=True)
 
     def on_submit(
-        self, state: FoldState, turn: ToolTurn, payload: dict[str, Any]
+        self, state: FoldState, turn: ToolTurn, submission: Submission
     ) -> FoldState:
         """The fold's ending: its visible text is the context to keep.
 
@@ -105,7 +105,7 @@ class FoldEnv(ToolEnv[FoldState]):
         :meth:`~focus.harness.agent.Agent.finish` drives when the
         interaction budget is spent -- so there is one place the kept text is written.
         """
-        del payload
+        del submission
         return replace(state, kept=turn.text)
 
 
