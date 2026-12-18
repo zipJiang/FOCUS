@@ -270,8 +270,14 @@ async def test_persistent_failure_raises_lean_error_not_a_model_error() -> None:
     assert not isinstance(caught.value, LeanTimeout)
 
 
-async def test_requests_fail_over_from_a_dead_server() -> None:
+async def test_requests_fail_over_from_a_dead_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     urls = ("http://lean-a", "http://lean-b")
+    # Break ties in URL order so the first request always tries the dead server.
+    monkeypatch.setattr(
+        "focus.services.lean.client.random.choice", lambda pool: pool[0]
+    )
     async with served(ScriptedBackend(), urls=urls, down=frozenset({"lean-a"})) as lean:
         for _ in range(5):
             assert (await lean.check("x")).sorries
