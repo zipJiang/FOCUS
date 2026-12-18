@@ -157,7 +157,7 @@ def _xml(name: str, **params: str) -> str:
     return f"<tool_call>\n<function={name}>\n{body}</function>\n</tool_call>"
 
 
-def _schema(name: str, **types: object) -> dict:
+def _schema(name: str, **types: object) -> dict[str, object]:
     properties = {
         key: kind if isinstance(kind, dict) else {"type": kind}
         for key, kind in types.items()

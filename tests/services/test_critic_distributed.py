@@ -61,10 +61,10 @@ def _worker(rank: int, world: int, port: int, out: str, budget: int, n: int) -> 
 
 @pytest.mark.parametrize(("budget", "n"), [(128, 4), (32, 3)])
 def test_two_ranks_train_exactly_as_one(tmp_path: Path, budget: int, n: int) -> None:
-    import torch.multiprocessing as mp
+    from torch.multiprocessing.spawn import spawn
 
     single = _run(tiny_learner(max_tokens_per_microbatch=budget), n)
-    mp.spawn(
+    spawn(
         _worker,
         args=(2, free_port(), str(tmp_path), budget, n),
         nprocs=2,

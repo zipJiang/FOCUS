@@ -1,4 +1,4 @@
-"""Asynchronous GRPO on miniF2F through a Tinker server, with a held-out test evaluation.
+"""Asynchronous GRPO on miniF2F through Tinker, with held-out evaluation.
 
 Train on one split (default ``valid``) for one epoch and evaluate on another (``test``).
 Each problem is one GRPO group: ``--group-size`` independent rollouts from the root
@@ -122,7 +122,11 @@ class StickyTinkerPolicy(TinkerPolicy):
                 future = self._holder.run_coroutine_threadsafe(self._dispatch(request))
                 response = await asyncio.wrap_future(future.future())
                 break
-            except (tinker.APIConnectionError, tinker.APITimeoutError, tinker.InternalServerError) as exc:
+            except (
+                tinker.APIConnectionError,
+                tinker.APITimeoutError,
+                tinker.InternalServerError,
+            ) as exc:
                 if attempt == 3:
                     raise
                 log.warning("sample retry %d after %r", attempt + 1, exc)
@@ -182,7 +186,7 @@ async def collect_group(
     index: int,
     behavior_step: int,
 ) -> dict[str, Any]:
-    """One problem's GRPO group: ``group_size`` root rollouts and their actor records."""
+    """Collect one problem's GRPO group of root rollouts and their actor records."""
     t0 = time.monotonic()
     world = build_world(problem, backend, run_config(base_policy.fresh(), args))
     collector = Collector(
@@ -290,7 +294,9 @@ async def evaluate(
 
 
 async def publish(training_client: Any, model: str) -> StickyTinkerPolicy:
-    sampler = await asyncio.to_thread(training_client.save_weights_and_get_sampling_client)
+    sampler = await asyncio.to_thread(
+        training_client.save_weights_and_get_sampling_client
+    )
     return await asyncio.to_thread(StickyTinkerPolicy, sampler, model=model)
 
 
@@ -328,9 +334,9 @@ def balance_for_dp(
 ) -> tuple[list[dict[str, Any]], list[int]]:
     """Order records so each data-parallel rank's contiguous share has similar tokens.
 
-    SkyRL hands rank ``i`` the ``i``-th contiguous block of equal *count*; with long-tailed
-    trajectories one rank otherwise gets most of the tokens and the rest wait at the
-    gradient all-reduce. Greedy longest-first into the lightest rank with room.
+    SkyRL gives each rank an equal count of contiguous records. Long trajectories
+    can leave one rank with most of the tokens while the rest wait at the gradient
+    all-reduce. Assign the longest records first to the lightest rank with room.
     """
     if dp_size <= 1 or not records:
         return records, [sum(len(r["tokens"]) for r in records)]
@@ -351,28 +357,44 @@ def describe_groups(groups: Sequence[dict[str, Any]]) -> dict[str, Any]:
     lengths = [len(r["tokens"]) for r in records]
     trained_tokens = [sum(r["loss_mask"]) for r in records]
     advs = [abs(r["reward"]) for r in records]
-    solved = [g for g in groups if g["rollouts"] and all(r["reward"] for r in g["rollouts"])]
-    unsolved = [g for g in groups if g["rollouts"] and not any(r["reward"] for r in g["rollouts"])]
+    solved = [
+        g for g in groups if g["rollouts"] and all(r["reward"] for r in g["rollouts"])
+    ]
+    unsolved = [
+        g
+        for g in groups
+        if g["rollouts"] and not any(r["reward"] for r in g["rollouts"])
+    ]
     return {
         "groups": len(groups),
         "group_errors": sum(1 for g in groups if g["error"]),
         "rollouts": len(rollouts),
         "rollout_failures": sum(g.get("failures", 0) for g in groups),
-        "solve_rate": statistics.fmean(r["reward"] for r in rollouts) if rollouts else None,
+        "solve_rate": statistics.fmean(r["reward"] for r in rollouts)
+        if rollouts
+        else None,
         "groups_all_solved": len(solved),
         "groups_none_solved": len(unsolved),
         "groups_with_signal": sum(1 for g in groups if g["records"]),
-        "truncated_rate": statistics.fmean(r["truncated"] for r in rollouts) if rollouts else None,
-        "turns_mean": statistics.fmean(r["turns"] for r in rollouts) if rollouts else None,
+        "truncated_rate": statistics.fmean(r["truncated"] for r in rollouts)
+        if rollouts
+        else None,
+        "turns_mean": statistics.fmean(r["turns"] for r in rollouts)
+        if rollouts
+        else None,
         "turns_max": max((r["turns"] for r in rollouts), default=None),
-        "rollout_tokens_mean": statistics.fmean(r["tokens"] for r in rollouts) if rollouts else None,
+        "rollout_tokens_mean": statistics.fmean(r["tokens"] for r in rollouts)
+        if rollouts
+        else None,
         "rollout_tokens_max": max((r["tokens"] for r in rollouts), default=None),
         "records": len(records),
         "record_tokens_sum": sum(lengths),
         "record_tokens_max": max(lengths, default=None),
         "trained_tokens_sum": sum(trained_tokens),
         "abs_advantage_mean": statistics.fmean(advs) if advs else None,
-        "group_seconds_mean": statistics.fmean(g["seconds"] for g in groups) if groups else None,
+        "group_seconds_mean": statistics.fmean(g["seconds"] for g in groups)
+        if groups
+        else None,
         "group_seconds_max": max((g["seconds"] for g in groups), default=None),
     }
 
@@ -387,7 +409,11 @@ async def train(args: argparse.Namespace) -> None:
     if args.resume_names:
         done = set(Path(args.resume_names).read_text().split())
         train_problems = [p for p in train_problems if p.name not in done]
-        log.info("resuming: %d problems already trained, %d left", len(done), len(train_problems))
+        log.info(
+            "resuming: %d problems already trained, %d left",
+            len(done),
+            len(train_problems),
+        )
 
     service = tinker.ServiceClient(base_url=args.base_url)
     training_client = await service.create_lora_training_client_async(
@@ -396,13 +422,19 @@ async def train(args: argparse.Namespace) -> None:
     log.info("training client ready (LoRA rank %d)", args.lora_rank)
     if args.resume_state:
         await asyncio.to_thread(
-            lambda: training_client.load_state_with_optimizer(args.resume_state).result()
+            lambda: training_client.load_state_with_optimizer(
+                args.resume_state
+            ).result()
         )
         log.info("loaded weights and optimizer state from %s", args.resume_state)
     if args.probe_tokens:
         vocab = len(training_client.get_tokenizer())
         seconds = await probe_long_sequence(training_client, args.probe_tokens, vocab)
-        log.info("long-sequence probe: %d tokens forward_backward in %.0fs", args.probe_tokens, seconds)
+        log.info(
+            "long-sequence probe: %d tokens forward_backward in %.0fs",
+            args.probe_tokens,
+            seconds,
+        )
 
     async with remote_backend(args.lean_url) as backend:
         failures = await backend.prepare([*train_problems, *test_problems])
@@ -421,8 +453,8 @@ async def train(args: argparse.Namespace) -> None:
 
         def launch() -> None:
             nonlocal next_index
-            # Count collecting groups, not finished ones waiting for a step: a group holds
-            # its slot until its slowest rollout ends, so counting both starves the engines.
+            # Count only collecting groups. A group holds its slot until its slowest
+            # rollout ends, so counting finished groups too starves the engines.
             # ``max_pending`` bounds the backlog (and so the policy lag) on top.
             while (
                 next_index < len(train_problems)
@@ -446,16 +478,27 @@ async def train(args: argparse.Namespace) -> None:
             )
             t_wait = time.monotonic()
             while len(ready) < need:
-                done, _ = await asyncio.wait(inflight, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait(
+                    inflight, return_when=asyncio.FIRST_COMPLETED
+                )
                 for task in done:
                     inflight.discard(task)
                     group = task.result()
                     ready.append(group)
                     for i, r in enumerate(group["rollouts"]):
-                        rollouts_fh.write(json.dumps({
-                            "name": group["name"], "sample": i, "behavior_step": group["behavior_step"],
-                            "learner_step_at_finish": step, **r,
-                        }, default=str) + "\n")  # fmt: skip
+                        rollouts_fh.write(
+                            json.dumps(
+                                {
+                                    "name": group["name"],
+                                    "sample": i,
+                                    "behavior_step": group["behavior_step"],
+                                    "learner_step_at_finish": step,
+                                    **r,
+                                },
+                                default=str,
+                            )
+                            + "\n"
+                        )
                     rollouts_fh.flush()
                 launch()
             wait_seconds = time.monotonic() - t_wait
@@ -465,14 +508,15 @@ async def train(args: argparse.Namespace) -> None:
             report["policy_lag"] = [step - g["behavior_step"] for g in batch]
             report["wait_seconds"] = round(wait_seconds, 1)
             records = [r for g in batch for r in g["records"]]
-            # SkyRL pads a batch to a multiple of the data-parallel size with loss-masked
-            # copies; a rank that receives only padding deadlocks the step (observed with
-            # DP=2). Keep the count a multiple of --dp-size by dropping the records whose
-            # advantage is smallest in magnitude (they carry the least gradient).
+            # SkyRL pads batches with loss-masked copies. A rank receiving only
+            # padding can deadlock the step (observed with DP=2). Drop the records
+            # with the smallest absolute advantage to keep a multiple of --dp-size.
             surplus = len(records) % args.dp_size
             if surplus:
                 records.sort(key=lambda r: abs(r["reward"]), reverse=True)
-                report["dropped_for_dp_alignment"] = [abs(r["reward"]) for r in records[-surplus:]]
+                report["dropped_for_dp_alignment"] = [
+                    abs(r["reward"]) for r in records[-surplus:]
+                ]
                 records = records[:-surplus]
             records, report["dp_token_split"] = balance_for_dp(records, args.dp_size)
             t_train = time.monotonic()
@@ -495,15 +539,27 @@ async def train(args: argparse.Namespace) -> None:
             launch()
             if args.ckpt_every and (step % args.ckpt_every == 0 or step == steps_total):
                 t_ck = time.monotonic()
-                saved = await asyncio.to_thread(lambda: training_client.save_state(f"step{step:04d}").result())
+                saved = await asyncio.to_thread(
+                    lambda step=step: training_client.save_state(
+                        f"step{step:04d}"
+                    ).result()
+                )
                 report["checkpoint"] = getattr(saved, "path", str(saved))
                 report["checkpoint_seconds"] = round(time.monotonic() - t_ck, 1)
-            log.info("STEP %s", json.dumps({k: v for k, v in report.items() if k != "metrics"}, default=str))
+            log.info(
+                "STEP %s",
+                json.dumps(
+                    {k: v for k, v in report.items() if k != "metrics"}, default=str
+                ),
+            )
             steps_fh.write(json.dumps(report, default=str) + "\n")
             steps_fh.flush()
 
         epoch_seconds = time.monotonic() - started
-        summary: dict[str, Any] = {"steps": step, "epoch_seconds": round(epoch_seconds, 1)}
+        summary: dict[str, Any] = {
+            "steps": step,
+            "epoch_seconds": round(epoch_seconds, 1),
+        }
         if not args.skip_eval:
             summary["eval"] = await evaluate(
                 f"step{step:04d}", policy, test_problems, backend, args, run_dir
@@ -537,9 +593,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--train-limit", type=int, default=None)
     p.add_argument("--test-limit", type=int, default=None)
     p.add_argument("--group-size", type=int, default=8)
-    p.add_argument("--batch-groups", type=int, default=8, help="groups per learner step")
-    p.add_argument("--groups-ahead", type=int, default=16, help="groups collecting at once")
-    p.add_argument("--max-pending", type=int, default=32, help="collecting + finished-but-untrained groups")
+    p.add_argument(
+        "--batch-groups", type=int, default=8, help="groups per learner step"
+    )
+    p.add_argument(
+        "--groups-ahead", type=int, default=16, help="groups collecting at once"
+    )
+    p.add_argument(
+        "--max-pending",
+        type=int,
+        default=32,
+        help="collecting + finished-but-untrained groups",
+    )
     p.add_argument("--max-turns", type=int, default=40)
     p.add_argument("--max-tokens", type=int, default=16384, help="per turn")
     p.add_argument("--context-limit", type=int, default=122880)
@@ -553,11 +618,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval-concurrency", type=int, default=128)
     p.add_argument("--skip-eval", action="store_true")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--resume-state", default=None, help="tinker:// state to load (with optimizer)")
-    p.add_argument("--resume-names", default=None, help="file of already-trained problem names")
+    p.add_argument(
+        "--resume-state", default=None, help="tinker:// state to load (with optimizer)"
+    )
+    p.add_argument(
+        "--resume-names", default=None, help="file of already-trained problem names"
+    )
     p.add_argument("--step-offset", type=int, default=0)
-    p.add_argument("--segment", type=int, default=0, help="process restart index (for audit)")
-    p.add_argument("--resume-eval", action="store_true", help="append to an eval file, skipping done rollouts")
+    p.add_argument(
+        "--segment", type=int, default=0, help="process restart index (for audit)"
+    )
+    p.add_argument(
+        "--resume-eval",
+        action="store_true",
+        help="append to an eval file, skipping done rollouts",
+    )
     return p.parse_args()
 
 
@@ -566,7 +641,7 @@ if __name__ == "__main__":
     for noisy in ("httpx", "tinker", "focus.search", "focus.scheduler"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     args = parse_args()
-    # The launcher's `$!` is setsid's PID, not ours; record the real one for kill/alive checks.
+    # The launcher sees setsid's PID. Record our own PID for liveness checks.
     Path(args.run_dir).mkdir(parents=True, exist_ok=True)
     (Path(args.run_dir) / f"{args.mode}.pid").write_text(f"{os.getpid()}\n")
     asyncio.run(train(args) if args.mode == "train" else eval_base(args))

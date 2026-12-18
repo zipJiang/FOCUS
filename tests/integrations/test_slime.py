@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -225,7 +225,7 @@ def _simple(policy: Any, problem: Problem) -> Collector:
 
 def test_a_rollout_step_returns_one_group_per_tree(stub: Stub) -> None:
     problems: list[Problem] = []
-    critic: list[list[Any]] = []
+    critic: list[Sequence[dict[str, Any]]] = []
 
     def collector_for(given: Any, problem: Problem) -> Collector:
         assert given is stub.policy
@@ -370,7 +370,12 @@ def test_a_partial_collection_is_a_failure_unless_allowed(stub: Stub) -> None:
 
 def test_the_rollout_refuses_slime_settings_before_collecting(stub: Stub) -> None:
     built: list[Any] = []
-    rollout = make_rollout(lambda policy, problem: built.append(problem))
+
+    def collector_for(policy: Any, problem: Problem) -> Collector:
+        built.append(problem)
+        return _collector(policy)
+
+    rollout = make_rollout(collector_for)
     with pytest.raises(ValueError, match="normalize_advantages"):
         rollout(slime_args(normalize_advantages=True), 0, Prompts())
     assert built == []

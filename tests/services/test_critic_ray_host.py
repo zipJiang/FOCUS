@@ -85,7 +85,9 @@ def test_a_worker_serves_the_critic_over_http(
         assert asyncio.run(call("predict", ["alpha"])) == [0.5]
         asyncio.run(call("end_step", 0, records))
         if deferred:  # held until the host's turn, through Ray
-            assert asyncio.run(call("status"))["pending_step"] == 0
+            status = asyncio.run(call("status"))
+            assert isinstance(status, dict)
+            assert status["pending_step"] == 0
             assert worker.train()["records"] == 4.0
         else:  # trained as the step closed
             assert worker.train() == {}
